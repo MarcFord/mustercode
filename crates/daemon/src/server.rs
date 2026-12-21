@@ -1,0 +1,345 @@
+//! Talks to clients over the socket.
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fs::{File, OpenOptions},
+    io::{BufReader, BufWriter, Write as _},
+    sync::{Arc, Condvar, Mutex},
+    time::Duration,
+};
+
+use anyhow::{Context as _, Result, bail};
+use mustercode_protocol::{
+    Call, Event, Listener, PROTOCOL, Request, Response, ServerMessage, SessionId, Stream, receive,
+    send,
+};
+
+use crate::{
+    core::{Daemon, Position},
+    lock,
+    platform::Paths,
+};
+
+/// The least time between two updates of what a client shows.
+const FRAME: Duration = Duration::from_millis(15);
+/// A client that asks this much without reading the answers is broken.
+const MAX_REPLIES: usize = 1000;
+
+/// Runs the daemon until it is told to stop.
+pub fn run() -> Result<()> {
+    let paths = Paths::find()?;
+    paths.create()?;
+    let _lock = only_one(&paths)?;
+    crate::open_log(&paths)?;
+    let socket = paths.socket();
+    // We hold the lock, so nobody is using a socket that is still there.
+    let _ = std::fs::remove_file(&socket);
+    let listener = Listener::bind(&socket).context("could not open the socket")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+    }
+    let daemon = Daemon::new(paths)?;
+    ctrlc::set_handler({
+        let daemon = daemon.clone();
+        move || stop(&daemon)
+    })?;
+    daemon.begin();
+    crate::log(format_args!(
+        "started, version {}",
+        env!("CARGO_PKG_VERSION")
+    ));
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let daemon = daemon.clone();
+                std::thread::spawn(move || serve(&daemon, stream));
+            }
+            Err(error) => {
+                crate::log(format_args!("could not accept a client: {error}"));
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+fn only_one(paths: &Paths) -> Result<File> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(paths.lock())?;
+    file.try_lock()
+        .ok()
+        .context("the daemon is already running")?;
+    Ok(file)
+}
+
+fn stop(daemon: &Daemon) -> ! {
+    daemon.stop();
+    let _ = std::fs::remove_file(daemon.paths.socket());
+    crate::log(format_args!("stopped"));
+    std::process::exit(0);
+}
+
+/// Everyone who is connected.
+#[derive(Default)]
+pub struct Clients(Mutex<Vec<Arc<Client>>>);
+
+/// What a client has yet to be sent. It holds that something changed, not
+/// what, so a slow client skips states instead of falling behind.
+#[derive(Default)]
+struct Client {
+    pending: Mutex<Pending>,
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct Pending {
+    closed: bool,
+    replies: VecDeque<ServerMessage>,
+    watching: bool,
+    sessions_changed: bool,
+    attached: BTreeMap<SessionId, Attachment>,
+}
+
+#[derive(Default)]
+struct Attachment {
+    changed: bool,
+    position: Position,
+}
+
+struct Work {
+    replies: VecDeque<ServerMessage>,
+    sessions: bool,
+    content: Vec<(SessionId, Position)>,
+}
+
+impl Clients {
+    pub fn sessions_changed(&self) {
+        for client in lock(&self.0).iter() {
+            client.update(|pending| pending.sessions_changed = pending.watching);
+        }
+    }
+
+    pub fn content_changed(&self, session: SessionId) {
+        for client in lock(&self.0).iter() {
+            client.update(|pending| {
+                if let Some(attachment) = pending.attached.get_mut(&session) {
+                    attachment.changed = true;
+                }
+            });
+        }
+    }
+}
+
+impl Client {
+    fn update(&self, change: impl FnOnce(&mut Pending)) {
+        change(&mut lock(&self.pending));
+        self.wake.notify_one();
+    }
+
+    /// Waits until there is something to send. `None` once the client is gone.
+    fn next(&self) -> Option<Work> {
+        let idle = |pending: &mut Pending| {
+            !pending.closed
+                && pending.replies.is_empty()
+                && !pending.sessions_changed
+                && !pending
+                    .attached
+                    .values()
+                    .any(|attachment| attachment.changed)
+        };
+        let mut pending = self.wake.wait_while(lock(&self.pending), idle).ok()?;
+        if pending.closed {
+            return None;
+        }
+        let changed = pending
+            .attached
+            .iter_mut()
+            .filter(|(_, attachment)| attachment.changed);
+        let content = changed.map(|(id, attachment)| {
+            attachment.changed = false;
+            (*id, attachment.position)
+        });
+        Some(Work {
+            content: content.collect(),
+            sessions: std::mem::take(&mut pending.sessions_changed),
+            replies: std::mem::take(&mut pending.replies),
+        })
+    }
+}
+
+fn serve(daemon: &Arc<Daemon>, stream: Stream) {
+    let Ok(output) = stream.try_clone() else {
+        return;
+    };
+    let client = Arc::new(Client::default());
+    lock(&daemon.clients.0).push(client.clone());
+    let writer = std::thread::spawn({
+        let (daemon, client) = (daemon.clone(), client.clone());
+        move || {
+            let _ = write(&daemon, &client, &output);
+            // Also ends the reader below.
+            let _ = output.shutdown(std::net::Shutdown::Both);
+        }
+    });
+    if let Err(error) = read(daemon, &client, &stream) {
+        // The error of a damaged message could quote what is in it.
+        let _ = error;
+        crate::log(format_args!(
+            "disconnected a client that sent an invalid message"
+        ));
+    }
+    client.update(|pending| pending.closed = true);
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+    let _ = writer.join();
+    lock(&daemon.clients.0).retain(|other| !Arc::ptr_eq(other, &client));
+}
+
+fn write(daemon: &Daemon, client: &Client, stream: &Stream) -> Result<()> {
+    let mut output = BufWriter::new(stream);
+    while let Some(work) = client.next() {
+        for reply in work.replies {
+            send(&mut output, &reply)?;
+        }
+        if work.sessions {
+            send(
+                &mut output,
+                &ServerMessage::Event(Event::Sessions(daemon.list())),
+            )?;
+        }
+        let limit = !work.content.is_empty();
+        for (session, position) in work.content {
+            // It may have been closed in the meantime.
+            let Ok((content, position)) = daemon.content(session, position) else {
+                continue;
+            };
+            client.update(|pending| {
+                if let Some(attachment) = pending.attached.get_mut(&session) {
+                    attachment.position = position;
+                }
+            });
+            send(
+                &mut output,
+                &ServerMessage::Event(Event::Content { session, content }),
+            )?;
+        }
+        output.flush()?;
+        if limit {
+            std::thread::sleep(FRAME);
+        }
+    }
+    Ok(())
+}
+
+fn read(daemon: &Arc<Daemon>, client: &Client, stream: &Stream) -> Result<()> {
+    let mut input = BufReader::new(stream);
+    let mut greeted = false;
+    let mut caller = None;
+    while let Some(Call { id, request }) = receive(&mut input)? {
+        let result = match &request {
+            Request::Hello { protocol, session } => {
+                greeted = *protocol == PROTOCOL;
+                caller = *session;
+                match greeted {
+                    true => Ok(Response::Hello {
+                        protocol: PROTOCOL,
+                        version: env!("CARGO_PKG_VERSION").into(),
+                        pid: std::process::id(),
+                    }),
+                    false => Err(anyhow::anyhow!(
+                        "the running daemon is a different version; \
+                         run `mustercode daemon stop` to replace it"
+                    )),
+                }
+            }
+            // Works for every version, or a new one could never replace an old one.
+            Request::Shutdown if !greeted && caller.is_none() => {
+                handle(daemon, client, None, request)
+            }
+            _ if !greeted => bail!("the first message was not a greeting"),
+            _ => handle(daemon, client, caller, request),
+        };
+        let result = result.map_err(|error| format!("{error:#}"));
+        let mut waiting = 0;
+        client.update(|pending| {
+            pending
+                .replies
+                .push_back(ServerMessage::Reply { id, result });
+            waiting = pending.replies.len();
+        });
+        if waiting > MAX_REPLIES {
+            bail!("the client does not read its answers");
+        }
+    }
+    Ok(())
+}
+
+/// `caller` is the session that the client runs in.
+fn handle(
+    daemon: &Arc<Daemon>,
+    client: &Client,
+    caller: Option<SessionId>,
+    request: Request,
+) -> Result<Response> {
+    if let Some(caller) = caller {
+        // Agents will be able to prompt each other once messages are logged
+        // and chains are limited. Until then they may only look.
+        let own_report = matches!(&request, Request::Report { session, .. } if *session == caller);
+        if !request.observes() && !own_report {
+            bail!("programs inside a session may not control sessions");
+        }
+    }
+    match request {
+        Request::Hello { .. } => bail!("already greeted"),
+        Request::Watch => {
+            client.update(|pending| pending.watching = true);
+            return Ok(Response::Sessions(daemon.list()));
+        }
+        Request::Start { spec, size } => {
+            return Ok(Response::Started {
+                session: daemon.start(spec, size)?,
+            });
+        }
+        Request::Read { session } => {
+            return Ok(Response::Content(
+                daemon.content(session, Position::default())?.0,
+            ));
+        }
+        Request::Attach { session } => {
+            daemon.content(session, Position::default())?;
+            let attachment = Attachment {
+                changed: true,
+                position: Position::default(),
+            };
+            client.update(|pending| {
+                pending.attached.insert(session, attachment);
+            });
+        }
+        Request::Detach { session } => {
+            client.update(|pending| {
+                pending.attached.remove(&session);
+            });
+        }
+        Request::Input { session, data } => daemon.input(session, data)?,
+        Request::Resize { session, size } => daemon.resize(session, size)?,
+        Request::Scroll { session, lines } => daemon.scroll(session, lines)?,
+        Request::Prompt { session, text } => daemon.prompt(session, text)?,
+        Request::Answer {
+            session,
+            request,
+            option,
+        } => daemon.answer(session, request, option)?,
+        Request::Cancel { session } => daemon.cancel(session)?,
+        Request::Seen { session } => daemon.seen(session)?,
+        Request::Report { session, report } => daemon.report(session, report)?,
+        Request::Rename { session, name } => daemon.rename(session, name)?,
+        Request::Restart { session } => daemon.restart(session)?,
+        Request::Close { session } => daemon.close(session)?,
+        // The client sees the connection close once everything has ended.
+        Request::Shutdown => stop(daemon),
+    }
+    Ok(Response::Done)
+}

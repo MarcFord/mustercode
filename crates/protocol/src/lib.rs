@@ -1,0 +1,256 @@
+//! Messages between the daemon and its clients.
+//!
+//! Each message is one line of JSON. A client sends [`Call`]s and receives
+//! [`ServerMessage`]s. The first call must be [`Request::Hello`].
+
+mod content;
+mod transport;
+
+use std::path::PathBuf;
+
+pub use content::*;
+use serde::{Deserialize, Serialize};
+pub use transport::*;
+
+/// Raised whenever a message changes in a way older peers cannot read.
+pub const PROTOCOL: u32 = 1;
+
+/// Set in the environment of every program the daemon starts.
+pub const SESSION_VARIABLE: &str = "MUSTERCODE_SESSION";
+/// Puts all of the daemon's files in one directory. Used by tests.
+pub const DIR_VARIABLE: &str = "MUSTERCODE_DIR";
+
+pub type SessionId = u64;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Call {
+    pub id: u64,
+    pub request: Request,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Request {
+    Hello {
+        protocol: u32,
+        /// The session this client runs in, when it runs in one.
+        session: Option<SessionId>,
+    },
+    /// Returns every session, and sends the list again whenever it changes.
+    Watch,
+    Start {
+        spec: SessionSpec,
+        size: TerminalSize,
+    },
+    /// Sends the session's content now and whenever it changes.
+    Attach {
+        session: SessionId,
+    },
+    Detach {
+        session: SessionId,
+    },
+    /// Returns the session's content once.
+    Read {
+        session: SessionId,
+    },
+    /// Raw input for a terminal.
+    Input {
+        session: SessionId,
+        data: String,
+    },
+    Resize {
+        session: SessionId,
+        size: TerminalSize,
+    },
+    /// Positive is towards older output.
+    Scroll {
+        session: SessionId,
+        lines: i32,
+    },
+    /// Gives an agent its next prompt.
+    Prompt {
+        session: SessionId,
+        text: String,
+    },
+    /// Answers a permission request from an ACP agent.
+    Answer {
+        session: SessionId,
+        request: u64,
+        option: String,
+    },
+    /// Stops an ACP agent's current turn.
+    Cancel {
+        session: SessionId,
+    },
+    /// The user has looked at the session, so "done" becomes "idle".
+    Seen {
+        session: SessionId,
+    },
+    /// Sent by an agent's hooks.
+    Report {
+        session: SessionId,
+        report: Report,
+    },
+    Rename {
+        session: SessionId,
+        name: Option<String>,
+    },
+    /// Starts an exited session again, resuming its conversation if possible.
+    Restart {
+        session: SessionId,
+    },
+    /// Ends the program and forgets the session.
+    Close {
+        session: SessionId,
+    },
+    /// Ends every program and the daemon. Sessions are restored on next start.
+    Shutdown,
+}
+
+impl Request {
+    /// Whether this only looks. Programs inside a session may do nothing else,
+    /// apart from reporting their own state.
+    pub fn observes(&self) -> bool {
+        matches!(
+            self,
+            Self::Hello { .. }
+                | Self::Watch
+                | Self::Attach { .. }
+                | Self::Detach { .. }
+                | Self::Read { .. }
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerMessage {
+    Reply {
+        id: u64,
+        result: Result<Response, String>,
+    },
+    Event(Event),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Response {
+    Hello {
+        protocol: u32,
+        version: String,
+        pid: u32,
+    },
+    Done,
+    Sessions(Vec<SessionInfo>),
+    Started {
+        session: SessionId,
+    },
+    Content(Content),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Event {
+    Sessions(Vec<SessionInfo>),
+    Content {
+        session: SessionId,
+        content: Content,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Terminal,
+    Acp,
+}
+
+/// What to run. `command` holds the program and its arguments.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSpec {
+    pub kind: Kind,
+    pub command: Vec<String>,
+    pub cwd: PathBuf,
+    pub name: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalSize {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl Default for TerminalSize {
+    fn default() -> Self {
+        Self {
+            cols: 100,
+            rows: 30,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Working,
+    /// Waiting for an approval or an answer.
+    NeedsYou,
+    /// Finished a turn that the user has not looked at.
+    Done,
+    Idle,
+    /// Not an agent, or not possible to tell.
+    Unknown,
+    Exited,
+}
+
+impl State {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::NeedsYou => "needs-you",
+            Self::Done => "done",
+            Self::Idle => "idle",
+            Self::Unknown => "unknown",
+            Self::Exited => "exited",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub id: SessionId,
+    pub kind: Kind,
+    pub command: Vec<String>,
+    pub cwd: PathBuf,
+    /// Chosen by the user.
+    pub name: Option<String>,
+    /// Chosen by the program.
+    pub title: Option<String>,
+    /// The agent that is running, when it is one we know.
+    pub agent: Option<String>,
+    pub state: State,
+    /// Turns the agent has finished.
+    pub turns: u64,
+    /// Whether the agent acts without asking. `None` when it has not said.
+    pub unattended: Option<bool>,
+    pub pid: Option<u32>,
+    pub exit_code: Option<i32>,
+    /// Why the session is not running, or was not resumed.
+    pub note: Option<String>,
+}
+
+impl SessionInfo {
+    pub fn label(&self) -> String {
+        let label = self.name.as_ref().or(self.title.as_ref());
+        label.cloned().unwrap_or_else(|| self.command.join(" "))
+    }
+}
+
+/// What an agent's hook tells us. Absent fields are unchanged.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Report {
+    pub state: Option<State>,
+    /// The agent's own id for its conversation, used to resume it.
+    pub conversation: Option<String>,
+    pub unattended: Option<bool>,
+}

@@ -1,7 +1,8 @@
 # Mustercode: design
 
 Status: base, licence and name approved 2026-12-21. Stage 0 passed the same day;
-see `spikes/stage0/README.md` for results and lessons.
+see `spikes/stage0/README.md` for results and lessons. Stage 1 is built and tested
+on Linux; see `docs/platforms.md` for macOS and Windows.
 
 Items marked **Proposed** are not yet approved by the project owner. Everything
 else comes from the owner's answers or was checked in source on the date above.
@@ -127,6 +128,11 @@ to exist are what it lacks:
 - The socket is local and restricted to the current user. No network port.
 - After a reboot the processes are gone. The daemon restores the layout and
   resumes agent sessions where the agent supports it.
+- Only shells and agents we know how to resume are started again. Running any
+  other command twice could repeat its effects, so it is listed as exited.
+  A resumed agent does not get its original options, such as `--model`, because
+  they can include a prompt.
+- What terminals showed is not saved to disk, because it can hold secrets.
 - The daemon does not depend on GPUI, so it can be built and tested alone.
 
 **Connecting the window.** The daemon keeps each terminal's screen and history.

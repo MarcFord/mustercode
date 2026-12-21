@@ -8,7 +8,17 @@ decisions and marks which are still proposed.
 
 Stage 0 is done. `spikes/stage0` is a throwaway prototype, not the product: read
 its README for lessons, but do not build on its code.
-Do not start stage 1 until the owner approves it.
+Stage 1, the daemon and command line tool, is built in `crates`. macOS and
+Windows are unproven until CI has run there: see `docs/platforms.md`.
+Do not start stage 2 until the owner approves it.
+
+## Commands
+
+- `cargo test --workspace`: all tests. End-to-end tests are in `crates/cli/tests`.
+- `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all`
+- `cargo deny check`: licences and known vulnerabilities.
+- Set `MUSTERCODE_DIR` to a temporary directory when running the program by
+  hand, or it uses the developer's own sessions.
 
 ## Product rules
 
@@ -28,6 +38,12 @@ Do not start stage 1 until the owner approves it.
 - The daemon must not depend on GPUI or any UI code.
 - Agents may prompt each other only within one project. Log every message and
   enforce the chain limit in the daemon, not in the agents.
+- Until messages are logged and chains are limited, programs inside a session
+  may read other sessions but not control them.
+- Never send Enter to an agent that is waiting for an answer: it could approve.
+- After a restart, run again only shells and known agents, never other commands.
+- Do not use a terminal or agent while holding the session lock. See the note at
+  the top of `crates/daemon/src/core.rs`.
 - The daemon socket is local and restricted to the current user.
 - Platform-specific code stays behind one interface, with an implementation for
   Linux, macOS and Windows. Do not merge a Linux-only feature without a tracked

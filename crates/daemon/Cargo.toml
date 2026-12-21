@@ -1,0 +1,29 @@
+[package]
+name = "mustercode-daemon"
+description = "Owns agent processes, so that windows can come and go"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+alacritty_terminal = "0.26"
+anyhow.workspace = true
+ctrlc = { version = "3.5", features = ["termination"] }
+mustercode-protocol.workspace = true
+portable-pty = "0.9"
+regex = "1"
+serde.workspace = true
+serde_json.workspace = true
+toml = "1"
+which = "8"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true

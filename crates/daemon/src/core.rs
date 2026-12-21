@@ -1,0 +1,886 @@
+//! The sessions, and everything that can be done with them.
+//!
+//! Lock order: a terminal reports its title while it is locked, and that locks
+//! the sessions. So never use a terminal or an agent while holding the sessions.
+
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context as _, Result, bail};
+use mustercode_protocol::{
+    Content, DIR_VARIABLE, Frame, Kind, Report, SESSION_VARIABLE, SessionId, SessionInfo,
+    SessionSpec, State, TerminalSize,
+};
+
+use crate::{
+    acp::{Acp, AcpEvent},
+    agents::{self, Restore},
+    detect::{Detector, Reading},
+    environment::{Environment, UserEnvironment},
+    lock, platform,
+    platform::Paths,
+    server::Clients,
+    store::{self, Saved, SavedSession},
+    terminal::{Launch, Terminal, TerminalEvent},
+    track::Tracker,
+};
+
+/// Time a program has to end by itself before it is killed.
+const GRACE: Duration = Duration::from_secs(3);
+/// When the machine shuts down, programs can end moments before the daemon is
+/// told. They must come back, so an ending is recorded only after this long.
+const ENDING_IS_FINAL: Duration = Duration::from_secs(5);
+/// Lets a burst of output finish before its screen is read.
+const BATCH: Duration = Duration::from_millis(50);
+/// Agents treat Enter as part of the paste if it follows immediately.
+const BEFORE_ENTER: Duration = Duration::from_millis(150);
+/// Until then, a new foreground process may not have become its program yet.
+const PROCESS_SETTLES: Duration = Duration::from_secs(2);
+const MAX_TITLE: usize = 200;
+
+pub struct Daemon {
+    pub paths: Paths,
+    pub clients: Clients,
+    exe: String,
+    environment: UserEnvironment,
+    detector: Detector,
+    sessions: Mutex<Sessions>,
+    saving: Mutex<()>,
+    look: Signal,
+    stopping: AtomicBool,
+}
+
+#[derive(Default)]
+struct Sessions {
+    last_id: SessionId,
+    all: BTreeMap<SessionId, Session>,
+}
+
+struct Session {
+    spec: SessionSpec,
+    size: TerminalSize,
+    /// Kept after the program has ended, so that its output can be read.
+    program: Option<Program>,
+    /// Counts starts, so that news from an earlier program is ignored.
+    generation: u64,
+    ended: Option<Ended>,
+    conversation: Option<String>,
+    raw_title: String,
+    title: Option<String>,
+    agent: Option<&'static str>,
+    foreground: Option<Foreground>,
+    tracker: Tracker,
+    unattended: Option<bool>,
+    note: Option<String>,
+}
+
+#[derive(Clone)]
+enum Program {
+    Terminal(Arc<Terminal>),
+    Acp(Arc<Acp>),
+}
+
+struct Ended {
+    code: Option<i32>,
+    at: Instant,
+    /// It ended before this daemon started.
+    earlier: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Foreground {
+    pid: u32,
+    since: Instant,
+    agent: Option<&'static str>,
+}
+
+/// How much of a session's content a client has.
+#[derive(Clone, Copy, Default)]
+pub struct Position {
+    generation: u64,
+    version: u64,
+}
+
+#[derive(Default)]
+struct Signal {
+    raised: Mutex<bool>,
+    condvar: Condvar,
+}
+
+impl Signal {
+    fn raise(&self) {
+        *lock(&self.raised) = true;
+        self.condvar.notify_one();
+    }
+
+    fn wait(&self, until: Option<Instant>) {
+        let raised = lock(&self.raised);
+        let mut raised = match until {
+            None => self.condvar.wait_while(raised, |raised| !*raised).unwrap(),
+            Some(until) => {
+                let timeout = until.saturating_duration_since(Instant::now());
+                self.condvar
+                    .wait_timeout_while(raised, timeout, |raised| !*raised)
+                    .unwrap()
+                    .0
+            }
+        };
+        *raised = false;
+    }
+}
+
+impl Session {
+    fn new(spec: SessionSpec, size: TerminalSize) -> Self {
+        Self {
+            agent: agents::identify(&spec.command),
+            spec,
+            size,
+            program: None,
+            generation: 0,
+            ended: None,
+            conversation: None,
+            raw_title: String::new(),
+            title: None,
+            foreground: None,
+            tracker: Tracker::default(),
+            unattended: None,
+            note: None,
+        }
+    }
+
+    fn info(&self, id: SessionId) -> SessionInfo {
+        let ended = self.ended.as_ref();
+        let pid = match &self.program {
+            Some(Program::Terminal(terminal)) => terminal.pid,
+            Some(Program::Acp(acp)) => Some(acp.pid),
+            None => None,
+        };
+        SessionInfo {
+            id,
+            kind: self.spec.kind,
+            command: self.spec.command.clone(),
+            cwd: self.spec.cwd.clone(),
+            name: self.spec.name.clone(),
+            title: self.title.clone(),
+            agent: self.agent.map(Into::into),
+            state: if ended.is_some() {
+                State::Exited
+            } else {
+                self.tracker.state
+            },
+            turns: self.tracker.turns,
+            unattended: self.unattended.filter(|_| ended.is_none()),
+            pid: pid.filter(|_| ended.is_none()),
+            exit_code: ended.and_then(|ended| ended.code),
+            note: self.note.clone(),
+        }
+    }
+
+    fn end(&mut self, code: Option<i32>) {
+        self.ended = Some(Ended {
+            code,
+            at: Instant::now(),
+            earlier: false,
+        });
+    }
+}
+
+impl Daemon {
+    pub fn new(paths: Paths) -> Result<Arc<Self>> {
+        let exe = std::env::current_exe()?;
+        let saved = store::load(&paths.sessions()).unwrap_or_else(|error| {
+            crate::log(format_args!(
+                "starting without the saved sessions: {error:#}"
+            ));
+            let _ = std::fs::rename(paths.sessions(), paths.sessions().with_extension("damaged"));
+            Saved::default()
+        });
+        let mut sessions = Sessions {
+            last_id: saved.last_id,
+            ..Sessions::default()
+        };
+        for old in saved.sessions {
+            let mut session = Session::new(old.spec, old.size);
+            session.conversation = old.conversation;
+            if old.ended {
+                session.ended = Some(Ended {
+                    code: None,
+                    at: Instant::now(),
+                    earlier: true,
+                });
+                session.note = Some("ended before the daemon was restarted".into());
+            }
+            sessions.last_id = sessions.last_id.max(old.id);
+            sessions.all.insert(old.id, session);
+        }
+        Ok(Arc::new(Self {
+            detector: Detector::load(&paths.config.join("rules")),
+            exe: exe
+                .to_str()
+                .context("the program's path is not valid text")?
+                .to_owned(),
+            paths,
+            clients: Clients::default(),
+            environment: UserEnvironment::default(),
+            sessions: Mutex::new(sessions),
+            saving: Mutex::default(),
+            look: Signal::default(),
+            stopping: AtomicBool::new(false),
+        }))
+    }
+
+    /// Starts what was running when the last daemon stopped, then follows states.
+    pub fn begin(self: &Arc<Self>) {
+        // Chosen before any client can add a session, which must not start twice.
+        let ids: Vec<SessionId> = {
+            let sessions = lock(&self.sessions);
+            let old = sessions
+                .all
+                .iter()
+                .filter(|(_, session)| session.ended.is_none());
+            old.map(|(id, _)| *id).collect()
+        };
+        let this = self.clone();
+        std::thread::spawn(move || {
+            this.environment.get();
+            for id in ids {
+                this.restore(id);
+            }
+        });
+        let this = self.clone();
+        std::thread::spawn(move || {
+            let mut again = None;
+            loop {
+                this.look.wait(again);
+                std::thread::sleep(BATCH);
+                again = this.read_screens();
+            }
+        });
+    }
+
+    pub fn list(&self) -> Vec<SessionInfo> {
+        lock(&self.sessions)
+            .all
+            .iter()
+            .map(|(id, session)| session.info(*id))
+            .collect()
+    }
+
+    pub fn content(&self, id: SessionId, position: Position) -> Result<(Content, Position)> {
+        let (program, generation, size) = self.with(id, |session| {
+            (session.program.clone(), session.generation, session.size)
+        })?;
+        let mut position = position;
+        if position.generation != generation {
+            position = Position {
+                generation,
+                version: 0,
+            };
+        }
+        let content = match program {
+            Some(Program::Terminal(terminal)) => Content::Frame(terminal.frame()),
+            Some(Program::Acp(acp)) => {
+                let (transcript, version) = acp.changes(position.version);
+                position.version = version;
+                Content::Transcript(transcript)
+            }
+            None => Content::Frame(Frame {
+                cols: size.cols,
+                rows: size.rows,
+                lines: vec![],
+                cursor: None,
+                offset: 0,
+                history: 0,
+                app_cursor: false,
+                bracketed_paste: false,
+            }),
+        };
+        Ok((content, position))
+    }
+
+    pub fn start(self: &Arc<Self>, spec: SessionSpec, size: TerminalSize) -> Result<SessionId> {
+        if spec.command.is_empty() {
+            bail!("no command was given");
+        }
+        if !spec.cwd.is_absolute() || !spec.cwd.is_dir() {
+            bail!("{} is not a directory", spec.cwd.display());
+        }
+        check_size(size)?;
+        let id = {
+            let mut sessions = lock(&self.sessions);
+            sessions.last_id += 1;
+            let id = sessions.last_id;
+            sessions.all.insert(id, Session::new(spec.clone(), size));
+            id
+        };
+        if let Err(error) = self.launch(id, spec.command, None) {
+            lock(&self.sessions).all.remove(&id);
+            self.clients.sessions_changed();
+            return Err(error);
+        }
+        self.save();
+        Ok(id)
+    }
+
+    pub fn restart(self: &Arc<Self>, id: SessionId) -> Result<()> {
+        let (spec, conversation) = self.with(id, |session| {
+            session
+                .ended
+                .as_ref()
+                .context("the session is still running")?;
+            anyhow::Ok((session.spec.clone(), session.conversation.clone()))
+        })??;
+        // The user asked for this, so even a command we would not repeat runs.
+        let command = match (
+            spec.kind,
+            agents::restore(&spec.command, conversation.as_deref()),
+        ) {
+            (Kind::Terminal, Restore::Run(command)) => command,
+            _ => spec.command,
+        };
+        self.launch(id, command, conversation)?;
+        self.save();
+        Ok(())
+    }
+
+    fn restore(self: &Arc<Self>, id: SessionId) {
+        let Ok((spec, conversation)) = self.with(id, |session| {
+            (session.spec.clone(), session.conversation.clone())
+        }) else {
+            return;
+        };
+        let restore = match spec.kind {
+            // An ACP agent does nothing until it gets a prompt.
+            Kind::Acp => Restore::Run(spec.command),
+            Kind::Terminal => agents::restore(&spec.command, conversation.as_deref()),
+        };
+        let problem = match restore {
+            Restore::Run(command) => match self.launch(id, command, conversation) {
+                Ok(()) => return,
+                Err(error) => format!("could not be started again: {error:#}"),
+            },
+            Restore::Leave => "not started again, because that could repeat its effects".into(),
+        };
+        let _ = self.with(id, |session| {
+            session.end(None);
+            session.note = Some(problem);
+        });
+        self.clients.sessions_changed();
+    }
+
+    /// `conversation` is one that an ACP agent should load.
+    fn launch(
+        self: &Arc<Self>,
+        id: SessionId,
+        mut command: Vec<String>,
+        conversation: Option<String>,
+    ) -> Result<()> {
+        if self.stopping.load(Ordering::Acquire) {
+            bail!("the daemon is stopping");
+        }
+        let environment = self.environment.get();
+        let (kind, cwd, size) = self.with(id, |session| {
+            (session.spec.kind, session.spec.cwd.clone(), session.size)
+        })?;
+        let program = find_program(&command[0], environment, &cwd)?;
+        if kind == Kind::Terminal {
+            let extra = agents::reporting_arguments(&command, &self.exe);
+            command.splice(1..1, extra);
+        }
+        command[0] = program;
+        let mut extra = vec![(SESSION_VARIABLE, id.to_string())];
+        if let Ok(dir) = std::env::var(DIR_VARIABLE) {
+            extra.push((DIR_VARIABLE, dir));
+        }
+        let launch = Launch {
+            command: &command,
+            cwd: &cwd,
+            environment,
+            extra: &extra,
+            size,
+        };
+
+        let (generation, old) = self.with(id, |session| {
+            session.generation += 1;
+            session.ended = None;
+            session.note = None;
+            session.title = None;
+            session.raw_title.clear();
+            session.foreground = None;
+            session.unattended = None;
+            session.tracker.reset();
+            (session.generation, session.program.take())
+        })?;
+        drop(old);
+        let this = self.clone();
+        let started = match kind {
+            Kind::Terminal => Terminal::start(&launch, move |event| {
+                this.terminal_event(id, generation, event);
+            })
+            .map(|terminal| Program::Terminal(Arc::new(terminal))),
+            Kind::Acp => Acp::start(&launch, conversation, move |event| {
+                this.acp_event(id, generation, event);
+            })
+            .map(Program::Acp),
+        };
+        let program = match started {
+            Ok(program) => program,
+            Err(error) => {
+                let _ = self.with(id, |session| {
+                    session.end(None);
+                    session.note = Some(format!("{error:#}"));
+                });
+                self.clients.sessions_changed();
+                return Err(error);
+            }
+        };
+        let kept = self.with(id, |session| session.program = Some(program.clone()));
+        if kept.is_err() || self.stopping.load(Ordering::Acquire) {
+            // Closed while it was starting.
+            program.hang_up();
+        }
+        self.clients.sessions_changed();
+        self.clients.content_changed(id);
+        self.look.raise();
+        Ok(())
+    }
+
+    fn with<T>(&self, id: SessionId, act: impl FnOnce(&mut Session) -> T) -> Result<T> {
+        let mut sessions = lock(&self.sessions);
+        let session = sessions
+            .all
+            .get_mut(&id)
+            .with_context(|| format!("no session {id}"))?;
+        Ok(act(session))
+    }
+
+    /// Like [`Self::with`], for news from a program that may have been replaced.
+    fn hear<T>(&self, id: SessionId, from: u64, act: impl FnOnce(&mut Session) -> T) -> Option<T> {
+        self.with(id, |session| {
+            (session.generation == from).then(|| act(session))
+        })
+        .ok()
+        .flatten()
+    }
+
+    fn running(&self, id: SessionId) -> Result<Program> {
+        self.with(id, |session| {
+            if session.ended.is_some() {
+                bail!("the session has ended");
+            }
+            session
+                .program
+                .clone()
+                .context("the session is still starting")
+        })?
+    }
+
+    fn terminal(&self, id: SessionId) -> Result<Arc<Terminal>> {
+        match self.running(id)? {
+            Program::Terminal(terminal) => Ok(terminal),
+            Program::Acp(_) => bail!("this agent has no terminal"),
+        }
+    }
+
+    fn acp(&self, id: SessionId) -> Result<Arc<Acp>> {
+        match self.running(id)? {
+            Program::Acp(acp) => Ok(acp),
+            Program::Terminal(_) => bail!("this agent runs in a terminal; answer it there"),
+        }
+    }
+
+    fn terminal_event(self: &Arc<Self>, id: SessionId, from: u64, event: TerminalEvent) {
+        match event {
+            TerminalEvent::Output => {
+                self.look.raise();
+                self.clients.content_changed(id);
+            }
+            TerminalEvent::Title(title) => {
+                let raw = title.unwrap_or_default();
+                let clean = clean_title(&raw);
+                let changed = self.hear(id, from, |session| {
+                    session.raw_title = raw;
+                    let changed = session.title != clean;
+                    session.title = clean;
+                    changed
+                });
+                if changed == Some(true) {
+                    self.clients.sessions_changed();
+                }
+            }
+            TerminalEvent::Exited(code) => self.ended(id, from, code, None),
+        }
+    }
+
+    fn acp_event(self: &Arc<Self>, id: SessionId, from: u64, event: AcpEvent) {
+        match event {
+            AcpEvent::Items => return self.clients.content_changed(id),
+            AcpEvent::State(state) => {
+                self.hear(id, from, |session| session.tracker.set(state));
+            }
+            AcpEvent::Conversation(conversation) => {
+                self.hear(id, from, |session| {
+                    session.conversation = Some(conversation)
+                });
+                self.save();
+            }
+            AcpEvent::Unattended(unattended) => {
+                self.hear(id, from, |session| session.unattended = unattended);
+            }
+            AcpEvent::Exited(code, error) => {
+                let error = error.filter(|_| code != Some(0));
+                return self.ended(id, from, code, error.as_deref().and_then(clean_title));
+            }
+        }
+        self.clients.sessions_changed();
+    }
+
+    fn ended(self: &Arc<Self>, id: SessionId, from: u64, code: Option<i32>, note: Option<String>) {
+        let heard = self.hear(id, from, |session| {
+            session.end(code);
+            session.note = note;
+        });
+        if heard.is_none() {
+            return;
+        }
+        self.clients.sessions_changed();
+        let this = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(ENDING_IS_FINAL + Duration::from_millis(100));
+            this.save();
+        });
+    }
+
+    /// Returns when to look again.
+    fn read_screens(&self) -> Option<Instant> {
+        let terminals: Vec<_> = {
+            let sessions = lock(&self.sessions);
+            let live = sessions
+                .all
+                .iter()
+                .filter(|(_, session)| session.ended.is_none());
+            live.filter_map(|(id, session)| match &session.program {
+                Some(Program::Terminal(terminal))
+                    if terminal.changed.swap(false, Ordering::AcqRel)
+                        || session.tracker.undecided() =>
+                {
+                    Some((*id, session.generation, terminal.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+        };
+        let mut again: Option<Instant> = None;
+        let mut changed = false;
+        for (id, generation, terminal) in terminals {
+            let Some((own, known, title)) = self.hear(id, generation, |session| {
+                let own = agents::identify(&session.spec.command);
+                (own, session.foreground, session.raw_title.clone())
+            }) else {
+                continue;
+            };
+            let foreground = if own.is_some() {
+                None
+            } else {
+                look_up(&terminal, known)
+            };
+            let agent = own.or(foreground.and_then(|foreground| foreground.agent));
+            let reading = agent.map(|agent| self.detector.read(agent, &title, &terminal.screen()));
+            self.hear(id, generation, |session| {
+                let before = session.info(id);
+                session.foreground = foreground;
+                if session.agent != agent {
+                    session.agent = agent;
+                    session.tracker.reset();
+                    session.unattended = None;
+                    session.conversation = None;
+                }
+                if let Some(reading) = reading {
+                    let next = session.tracker.observe(reading, Instant::now());
+                    again = again.into_iter().chain(next).min();
+                }
+                changed |= session.info(id) != before;
+            });
+        }
+        if changed {
+            self.clients.sessions_changed();
+        }
+        again
+    }
+
+    pub fn input(&self, id: SessionId, data: String) -> Result<()> {
+        self.terminal(id)?.write(data)
+    }
+
+    pub fn resize(&self, id: SessionId, size: TerminalSize) -> Result<()> {
+        check_size(size)?;
+        if self.terminal(id)?.resize(size)? {
+            self.with(id, |session| session.size = size)?;
+            self.clients.content_changed(id);
+        }
+        Ok(())
+    }
+
+    pub fn scroll(&self, id: SessionId, lines: i32) -> Result<()> {
+        let Some(Program::Terminal(terminal)) = self.with(id, |s| s.program.clone())? else {
+            bail!("this session has no terminal");
+        };
+        terminal.scroll(lines);
+        self.clients.content_changed(id);
+        Ok(())
+    }
+
+    pub fn prompt(&self, id: SessionId, text: String) -> Result<()> {
+        if text.trim().is_empty() {
+            bail!("the prompt is empty");
+        }
+        let terminal = match self.running(id)? {
+            Program::Acp(acp) => return acp.prompt(text),
+            Program::Terminal(terminal) => terminal,
+        };
+        self.refuse_if_asking(id, &terminal)?;
+        // Control characters could end the paste early or press other keys.
+        let text: String = text
+            .trim_end()
+            .replace("\r\n", "\n")
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+            .collect();
+        if terminal.bracketed_paste() {
+            terminal.write(format!("\x1b[200~{text}\x1b[201~"))?;
+        } else if text.contains('\n') {
+            bail!("this program would run each line of the prompt separately");
+        } else {
+            terminal.write(text)?;
+        }
+        std::thread::sleep(BEFORE_ENTER);
+        self.refuse_if_asking(id, &terminal)?;
+        terminal.write("\r")
+    }
+
+    /// Enter would answer an open question, which only the user may do.
+    fn refuse_if_asking(&self, id: SessionId, terminal: &Terminal) -> Result<()> {
+        let (state, agent, title) = self.with(id, |session| {
+            (
+                session.tracker.state,
+                session.agent,
+                session.raw_title.clone(),
+            )
+        })?;
+        let asks = |agent| {
+            self.detector.read(agent, &title, &terminal.screen()) == Reading::State(State::NeedsYou)
+        };
+        if state == State::NeedsYou || agent.is_some_and(asks) {
+            bail!("the agent is waiting for your answer; attach to it first");
+        }
+        Ok(())
+    }
+
+    pub fn answer(&self, id: SessionId, request: u64, option: String) -> Result<()> {
+        self.acp(id)?.answer(request, option)
+    }
+
+    pub fn cancel(&self, id: SessionId) -> Result<()> {
+        self.acp(id)?.cancel()
+    }
+
+    pub fn seen(&self, id: SessionId) -> Result<()> {
+        self.with(id, |session| session.tracker.seen())?;
+        self.clients.sessions_changed();
+        Ok(())
+    }
+
+    pub fn report(&self, id: SessionId, report: Report) -> Result<()> {
+        let save = self.with(id, |session| {
+            if let Some(state) = report.state {
+                session.tracker.report(state);
+            }
+            session.unattended = report.unattended.or(session.unattended);
+            let new = report.conversation.is_some() && report.conversation != session.conversation;
+            if new {
+                session.conversation = report.conversation;
+            }
+            new
+        })?;
+        if save {
+            self.save();
+        }
+        self.clients.sessions_changed();
+        Ok(())
+    }
+
+    pub fn rename(&self, id: SessionId, name: Option<String>) -> Result<()> {
+        self.with(id, |session| session.spec.name = name)?;
+        self.save();
+        self.clients.sessions_changed();
+        Ok(())
+    }
+
+    pub fn close(&self, id: SessionId) -> Result<()> {
+        let session = lock(&self.sessions).all.remove(&id);
+        let session = session.with_context(|| format!("no session {id}"))?;
+        self.save();
+        self.clients.sessions_changed();
+        if let (Some(program), None) = (session.program, session.ended) {
+            program.hang_up();
+            std::thread::spawn(move || {
+                std::thread::sleep(GRACE);
+                program.kill();
+            });
+        }
+        Ok(())
+    }
+
+    /// Ends every program, but keeps the sessions for the next start.
+    pub fn stop(&self) {
+        if self.stopping.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.save();
+        let programs: Vec<Program> = {
+            let sessions = lock(&self.sessions);
+            let live = sessions
+                .all
+                .values()
+                .filter(|session| session.ended.is_none());
+            live.filter_map(|session| session.program.clone()).collect()
+        };
+        programs.iter().for_each(Program::hang_up);
+        let deadline = Instant::now() + GRACE;
+        while Instant::now() < deadline && programs.iter().any(Program::is_alive) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        programs.iter().for_each(Program::kill);
+    }
+
+    fn save(&self) {
+        let _saving = lock(&self.saving);
+        let saved = {
+            let sessions = lock(&self.sessions);
+            let save = |(id, session): (&SessionId, &Session)| SavedSession {
+                id: *id,
+                spec: session.spec.clone(),
+                size: session.size,
+                conversation: session.conversation.clone(),
+                ended: session
+                    .ended
+                    .as_ref()
+                    .is_some_and(|ended| ended.earlier || ended.at.elapsed() >= ENDING_IS_FINAL),
+            };
+            Saved {
+                last_id: sessions.last_id,
+                sessions: sessions.all.iter().map(save).collect(),
+            }
+        };
+        if let Err(error) = store::save(&self.paths.sessions(), &saved) {
+            crate::log(format_args!("could not save the sessions: {error:#}"));
+        }
+    }
+}
+
+impl Program {
+    fn hang_up(&self) {
+        match self {
+            Self::Terminal(terminal) => terminal.hang_up(),
+            Self::Acp(acp) => acp.hang_up(),
+        }
+    }
+
+    fn kill(&self) {
+        match self {
+            Self::Terminal(terminal) => terminal.kill(),
+            Self::Acp(acp) => acp.kill(),
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Terminal(terminal) => terminal.is_alive(),
+            Self::Acp(acp) => acp.is_alive(),
+        }
+    }
+}
+
+/// The agent that has the terminal now, such as one started by hand in a shell.
+fn look_up(terminal: &Terminal, known: Option<Foreground>) -> Option<Foreground> {
+    let pid = terminal.foreground()?;
+    let known = known.filter(|known| known.pid == pid);
+    if let Some(known) = known.filter(|known| known.since.elapsed() > PROCESS_SETTLES) {
+        return Some(known);
+    }
+    let since = known.map_or_else(Instant::now, |known| known.since);
+    let agent = platform::command_line(pid).and_then(|command| agents::identify(&command));
+    Some(Foreground { pid, since, agent })
+}
+
+fn find_program(name: &str, environment: &Environment, cwd: &Path) -> Result<String> {
+    let path = environment
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("PATH"));
+    let found = which::which_in(name, path.map(|(_, value)| value), cwd)
+        .ok()
+        .with_context(|| format!("{name} was not found"))?;
+    Ok(found
+        .to_str()
+        .context("the program's path is not valid text")?
+        .to_owned())
+}
+
+fn check_size(size: TerminalSize) -> Result<()> {
+    if !(2..=1000).contains(&size.cols) || !(1..=1000).contains(&size.rows) {
+        bail!(
+            "{} by {} is not a usable terminal size",
+            size.cols,
+            size.rows
+        );
+    }
+    Ok(())
+}
+
+/// Removes the symbol that agents put first and animate, and anything that
+/// could upset where the title is shown.
+fn clean_title(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_TITLE)
+        .collect();
+    let clean = clean.trim();
+    let clean = match clean.split_once(' ') {
+        Some((first, rest))
+            if first.chars().count() == 1
+                && !first.is_ascii()
+                && !first.contains(char::is_alphanumeric) =>
+        {
+            rest.trim()
+        }
+        _ => clean,
+    };
+    (!clean.is_empty()).then(|| clean.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titles_lose_their_animation() {
+        assert_eq!(
+            clean_title("◐ Fix greeting").as_deref(),
+            Some("Fix greeting")
+        );
+        assert_eq!(
+            clean_title("~/src \x1b[31mx").as_deref(),
+            Some("~/src [31mx")
+        );
+        assert_eq!(clean_title("日 本").as_deref(), Some("日 本"));
+        assert_eq!(clean_title("  "), None);
+    }
+}
