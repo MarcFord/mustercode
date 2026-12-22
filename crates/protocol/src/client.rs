@@ -3,15 +3,16 @@
 use std::{
     collections::VecDeque,
     io::{BufReader, Write as _},
+    path::Path,
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
-use anyhow::{Context as _, Result, anyhow, bail};
-use mustercode_daemon::platform::Paths;
-use mustercode_protocol::{
-    Call, Event, PROTOCOL, Request, Response, SESSION_VARIABLE, ServerMessage, SessionId, Stream,
-    connect, receive, send,
+use crate::{
+    Call, Event, PROTOCOL, Paths, Request, Response, SESSION_VARIABLE, ServerMessage, SessionId,
+    Stream, connect, detach, receive, send,
 };
+use anyhow::{Context as _, Result, anyhow, bail};
 
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -36,6 +37,22 @@ pub fn own_session() -> Option<SessionId> {
     std::env::var(SESSION_VARIABLE).ok()?.parse().ok()
 }
 
+/// Starts `mustercode daemon run` so that it outlives this program.
+fn start(program: &Path) -> Result<()> {
+    let mut command = Command::new(program);
+    command.args(["daemon", "run"]);
+    // Do not keep a directory in use that the user may want to remove.
+    if let Some(home) = std::env::home_dir().filter(|home| home.is_dir()) {
+        command.current_dir(home);
+    }
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    detach(&mut command);
+    let started = command.spawn();
+    let mut child = started.with_context(|| format!("could not run {}", program.display()))?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
 impl Client {
     /// Connects without a greeting. `None` when no daemon is running.
     pub fn open() -> Result<Option<Self>> {
@@ -56,12 +73,12 @@ impl Client {
         Ok(Some(client))
     }
 
-    /// Connects, starting the daemon if needed.
-    pub fn connect_or_start() -> Result<Self> {
+    /// Connects, starting the daemon if needed. `program` is the command line tool.
+    pub fn connect_or_start(program: &Path) -> Result<Self> {
         if let Some(client) = Self::connect()? {
             return Ok(client);
         }
-        mustercode_daemon::start_detached()?;
+        start(program)?;
         let deadline = Instant::now() + START_TIMEOUT;
         while Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(2));

@@ -12,7 +12,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, bail};
-use mustercode_protocol::{Item, Outcome, PermissionOption, State, Transcript};
+use mustercode_protocol::{Ask, Item, Outcome, PermissionOption, State, Transcript};
 use serde_json::{Value, json};
 
 use crate::{lock, platform, terminal::Launch};
@@ -21,6 +21,8 @@ pub enum AcpEvent {
     /// The transcript changed.
     Items,
     State(State),
+    /// Every request that is waiting for an answer.
+    Asks(Vec<Ask>),
     Conversation(String),
     Unattended(Option<bool>),
     /// The exit code, and the last thing the agent printed as an error.
@@ -230,6 +232,7 @@ impl Acp {
             (rpc_id, !inner.permissions.is_empty())
         };
         // Before the reply, because the agent can finish right after it.
+        self.tell_asks();
         if !waiting {
             (self.notify)(AcpEvent::State(State::Working));
         }
@@ -248,6 +251,7 @@ impl Acp {
             }
             (inner.conversation.clone().context("the agent has not started")?, waiting)
         };
+        self.tell_asks();
         self.write(json!({
             "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": conversation },
         }))?;
@@ -256,6 +260,19 @@ impl Acp {
         }
         (self.notify)(AcpEvent::Items);
         Ok(())
+    }
+
+    fn tell_asks(&self) {
+        let ask = |versioned: &Versioned| match &versioned.item {
+            Item::Permission { request, title, options, outcome: Outcome::Waiting } => Some(Ask {
+                title: title.clone(),
+                request: Some(*request),
+                options: options.clone(),
+            }),
+            _ => None,
+        };
+        let asks = lock(&self.inner).items.iter().filter_map(ask).collect();
+        (self.notify)(AcpEvent::Asks(asks));
     }
 
     pub fn note(&self, text: String) {
@@ -334,6 +351,7 @@ impl Acp {
             outcome: Outcome::Waiting,
         });
         drop(inner);
+        self.tell_asks();
         (self.notify)(AcpEvent::State(State::NeedsYou));
         (self.notify)(AcpEvent::Items);
     }

@@ -10,14 +10,13 @@ use std::{
 
 use anyhow::{Context as _, Result, bail};
 use mustercode_protocol::{
-    Call, Event, Listener, PROTOCOL, Request, Response, ServerMessage, SessionId, Stream, receive,
-    send,
+    Call, Event, Listener, PROTOCOL, Paths, Request, Response, ServerMessage, SessionId, Stream,
+    receive, send,
 };
 
 use crate::{
     core::{Daemon, Position},
     lock,
-    platform::Paths,
 };
 
 /// The least time between two updates of what a client shows.
@@ -91,7 +90,9 @@ struct Pending {
     closed: bool,
     replies: VecDeque<ServerMessage>,
     watching: bool,
-    sessions_changed: bool,
+    overview_changed: bool,
+    /// The session that the user has in front of them.
+    looking: Option<SessionId>,
     attached: BTreeMap<SessionId, Attachment>,
 }
 
@@ -105,14 +106,18 @@ struct Attachment {
 
 struct Work {
     replies: VecDeque<ServerMessage>,
-    sessions: bool,
+    overview: bool,
     content: Vec<(SessionId, u64, Position)>,
 }
 
 impl Clients {
-    pub fn sessions_changed(&self) {
+    pub fn are_looking_at(&self, session: SessionId) -> bool {
+        lock(&self.0).iter().any(|client| lock(&client.pending).looking == Some(session))
+    }
+
+    pub fn overview_changed(&self) {
         for client in lock(&self.0).iter() {
-            client.update(|pending| pending.sessions_changed = pending.watching);
+            client.update(|pending| pending.overview_changed = pending.watching);
         }
     }
 
@@ -139,7 +144,7 @@ impl Client {
         let idle = |pending: &mut Pending| {
             !pending.closed
                 && pending.replies.is_empty()
-                && !pending.sessions_changed
+                && !pending.overview_changed
                 && !pending.attached.values().any(|attachment| attachment.changed)
         };
         let mut pending = self.wake.wait_while(lock(&self.pending), idle).ok()?;
@@ -153,7 +158,7 @@ impl Client {
         });
         Some(Work {
             content: content.collect(),
-            sessions: std::mem::take(&mut pending.sessions_changed),
+            overview: std::mem::take(&mut pending.overview_changed),
             replies: std::mem::take(&mut pending.replies),
         })
     }
@@ -190,8 +195,8 @@ fn write(daemon: &Daemon, client: &Client, stream: &Stream) -> Result<()> {
         for reply in work.replies {
             send(&mut output, &reply)?;
         }
-        if work.sessions {
-            send(&mut output, &ServerMessage::Event(Event::Sessions(daemon.list())))?;
+        if work.overview {
+            send(&mut output, &ServerMessage::Event(Event::Overview(daemon.overview())))?;
         }
         let limit = !work.content.is_empty();
         for (session, call, position) in work.content {
@@ -277,7 +282,7 @@ fn handle(
         Request::Hello { .. } => bail!("already greeted"),
         Request::Watch => {
             client.update(|pending| pending.watching = true);
-            return Ok(Response::Sessions(daemon.list()));
+            return Ok(Response::Overview(daemon.overview()));
         }
         Request::Start { spec, size } => {
             return Ok(Response::Started { session: daemon.start(spec, size)? });
@@ -306,6 +311,21 @@ fn handle(
         Request::Seen { session } => daemon.seen(session)?,
         Request::Report { session, report } => daemon.report(session, report)?,
         Request::Rename { session, name } => daemon.rename(session, name)?,
+        Request::RenameTask { task, name } => daemon.rename_task(task, name)?,
+        Request::CloseTask { task } => daemon.close_task(task)?,
+        Request::OpenProject { path } => daemon.open_project(&path)?,
+        Request::CloseProject { path } => daemon.close_project(&path)?,
+        Request::Look { session } => {
+            client.update(|pending| pending.looking = session);
+            if let Some(session) = session {
+                daemon.seen(session)?;
+            }
+        }
+        Request::SetDraft { session, text } => daemon.set_draft(session, text)?,
+        Request::Draft { session } => return Ok(Response::Text(daemon.draft(session)?)),
+        Request::Prompts { project, contains, limit } => {
+            return Ok(Response::Prompts(daemon.prompts(project.as_deref(), &contains, limit)));
+        }
         Request::Restart { session } => daemon.restart(session)?,
         Request::Close { session } => daemon.close(session)?,
         // The client sees the connection close once everything has ended.

@@ -6,16 +6,22 @@
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
-use mustercode_protocol::{SessionId, SessionSpec, TerminalSize};
+use mustercode_protocol::{
+    Project, SessionId, SessionSpec, TaskId, TaskInfo, TerminalSize, write_private,
+};
 use serde::{Deserialize, Serialize};
-
-use crate::platform;
 
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Saved {
     /// Ids are never used twice.
     pub last_id: SessionId,
     pub sessions: Vec<SavedSession>,
+    #[serde(default)]
+    pub projects: Vec<Project>,
+    #[serde(default)]
+    pub last_task: TaskId,
+    #[serde(default)]
+    pub tasks: Vec<TaskInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -37,7 +43,7 @@ pub fn load(path: &Path) -> Result<Saved> {
 }
 
 pub fn save(path: &Path, saved: &Saved) -> Result<()> {
-    Ok(platform::write_private(path, &serde_json::to_vec_pretty(saved)?)?)
+    Ok(write_private(path, &serde_json::to_vec_pretty(saved)?)?)
 }
 
 #[cfg(test)]
@@ -56,6 +62,7 @@ mod tests {
             command: vec!["claude".into()],
             cwd: "/tmp".into(),
             name: Some("api".into()),
+            task: Some(2),
         };
         let session = SavedSession {
             id: 3,
@@ -64,7 +71,7 @@ mod tests {
             conversation: Some("abc".into()),
             ended: false,
         };
-        let saved = Saved { last_id: 3, sessions: vec![session] };
+        let saved = Saved { last_id: 3, sessions: vec![session], ..Saved::default() };
         save(&path, &saved).unwrap();
         save(&path, &saved).unwrap();
         assert_eq!(load(&path).unwrap(), saved);

@@ -3,17 +3,23 @@
 //! Each message is one line of JSON. A client sends [`Call`]s and receives
 //! [`ServerMessage`]s. The first call must be [`Request::Hello`].
 
+mod client;
 mod content;
+mod files;
+mod system;
 mod transport;
 
 use std::path::PathBuf;
 
+pub use client::*;
 pub use content::*;
+pub use files::*;
 use serde::{Deserialize, Serialize};
+pub use system::*;
 pub use transport::*;
 
 /// Raised whenever a message changes in a way older peers cannot read.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 /// Set in the environment of every program the daemon starts.
 pub const SESSION_VARIABLE: &str = "MUSTERCODE_SESSION";
@@ -21,6 +27,7 @@ pub const SESSION_VARIABLE: &str = "MUSTERCODE_SESSION";
 pub const DIR_VARIABLE: &str = "MUSTERCODE_DIR";
 
 pub type SessionId = u64;
+pub type TaskId = u64;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Call {
@@ -36,7 +43,7 @@ pub enum Request {
         /// The session this client runs in, when it runs in one.
         session: Option<SessionId>,
     },
-    /// Returns every session, and sends the list again whenever it changes.
+    /// Returns the overview, and sends it again whenever it changes.
     Watch,
     Start {
         spec: SessionSpec,
@@ -95,6 +102,40 @@ pub enum Request {
         session: SessionId,
         name: Option<String>,
     },
+    RenameTask {
+        task: TaskId,
+        name: Option<String>,
+    },
+    /// Closes all of the task's sessions.
+    CloseTask {
+        task: TaskId,
+    },
+    /// Lists a directory as a project, even while nothing runs in it.
+    OpenProject {
+        path: PathBuf,
+    },
+    /// Only when nothing runs in it.
+    CloseProject {
+        path: PathBuf,
+    },
+    /// What the user is looking at, in a window that has the focus.
+    Look {
+        session: Option<SessionId>,
+    },
+    /// Keeps a prompt that is still being written.
+    SetDraft {
+        session: SessionId,
+        text: String,
+    },
+    Draft {
+        session: SessionId,
+    },
+    /// Earlier prompts, newest first and without repeats.
+    Prompts {
+        project: Option<PathBuf>,
+        contains: String,
+        limit: usize,
+    },
     /// Starts an exited session again, resuming its conversation if possible.
     Restart {
         session: SessionId,
@@ -134,7 +175,9 @@ pub enum ServerMessage {
 pub enum Response {
     Hello { protocol: u32, version: String, pid: u32 },
     Done,
-    Sessions(Vec<SessionInfo>),
+    Overview(Overview),
+    Text(String),
+    Prompts(Vec<PastPrompt>),
     Started { session: SessionId },
     Content(Content),
 }
@@ -142,7 +185,7 @@ pub enum Response {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Event {
-    Sessions(Vec<SessionInfo>),
+    Overview(Overview),
     Content { session: SessionId, content: Content },
 }
 
@@ -160,6 +203,57 @@ pub struct SessionSpec {
     pub command: Vec<String>,
     pub cwd: PathBuf,
     pub name: Option<String>,
+    /// The task it is part of. Without one, it gets its own.
+    #[serde(default)]
+    pub task: Option<TaskId>,
+}
+
+/// Everything that is going on.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Overview {
+    /// In the order they were opened.
+    pub projects: Vec<Project>,
+    /// Oldest first.
+    pub tasks: Vec<TaskInfo>,
+    pub sessions: Vec<SessionInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Project {
+    pub path: PathBuf,
+}
+
+impl Project {
+    pub fn name(&self) -> String {
+        let name = self.path.file_name().unwrap_or(self.path.as_os_str());
+        name.to_string_lossy().into_owned()
+    }
+}
+
+/// A goal, and the agents and terminals that work on it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskInfo {
+    pub id: TaskId,
+    pub project: PathBuf,
+    /// Chosen by the user.
+    pub name: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PastPrompt {
+    /// Seconds since 1970.
+    pub time: u64,
+    pub project: PathBuf,
+    pub text: String,
+}
+
+/// Something an agent wants to know before it goes on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ask {
+    pub title: String,
+    /// For [`Request::Answer`]. Without it, the answer goes into the terminal.
+    pub request: Option<u64>,
+    pub options: Vec<PermissionOption>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,6 +298,7 @@ impl State {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub id: SessionId,
+    pub task: TaskId,
     pub kind: Kind,
     pub command: Vec<String>,
     pub cwd: PathBuf,
@@ -214,6 +309,10 @@ pub struct SessionInfo {
     /// The agent that is running, when it is one we know.
     pub agent: Option<String>,
     pub state: State,
+    /// When it got into this state, in seconds since 1970.
+    pub since: u64,
+    /// What it needs you for, as far as we know.
+    pub asks: Vec<Ask>,
     /// Turns the agent has finished.
     pub turns: u64,
     /// Whether the agent acts without asking. `None` when it has not said.
@@ -238,4 +337,7 @@ pub struct Report {
     /// The agent's own id for its conversation, used to resume it.
     pub conversation: Option<String>,
     pub unattended: Option<bool>,
+    /// What the agent asks for.
+    #[serde(default)]
+    pub asks: Option<String>,
 }

@@ -97,7 +97,15 @@ pub fn report_from_hook(input: &Value) -> Report {
     };
     // Before the first prompt there is no conversation that could be resumed.
     let conversation = (event != "SessionStart").then(|| input["session_id"].as_str()).flatten();
+    let asks = (event == "PermissionRequest").then(|| {
+        let tool = input["tool_name"].as_str().unwrap_or("a tool");
+        // Only what makes the request recognisable. The terminal has the rest.
+        let details = ["command", "file_path", "url", "description"];
+        let detail = details.iter().find_map(|name| input["tool_input"][name].as_str());
+        detail.map_or(tool.to_owned(), |detail| format!("{tool}: {detail}"))
+    });
     Report {
+        asks,
         state,
         conversation: conversation.map(Into::into),
         unattended: input["permission_mode"]
@@ -172,5 +180,10 @@ mod tests {
         assert_eq!(hook("Stop").unattended, Some(true));
         assert_eq!(hook("Stop").conversation.as_deref(), Some("s"));
         assert_eq!(hook("SessionStart").conversation, None);
+        let ask = json!({
+            "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+            "tool_input": { "command": "make test" },
+        });
+        assert_eq!(report_from_hook(&ask).asks.as_deref(), Some("Bash: make test"));
     }
 }

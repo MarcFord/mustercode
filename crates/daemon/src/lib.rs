@@ -8,9 +8,12 @@ mod core;
 mod detect;
 pub mod environment;
 mod history;
+mod notify;
 pub mod platform;
+mod prompts;
 mod runs;
 mod server;
+mod settings;
 mod store;
 mod terminal;
 mod track;
@@ -19,12 +22,12 @@ use std::{
     fmt::Arguments,
     fs::{File, OpenOptions},
     io::Write as _,
-    process::{Command, Stdio},
     sync::{Mutex, MutexGuard, OnceLock, PoisonError},
     time::SystemTime,
 };
 
 use anyhow::Result;
+use mustercode_protocol::{Paths, private_file};
 pub use server::run;
 
 const MAX_LOG: u64 = 1024 * 1024;
@@ -39,12 +42,12 @@ pub(crate) fn log(message: Arguments) {
     }
 }
 
-fn open_log(paths: &platform::Paths) -> Result<()> {
+fn open_log(paths: &Paths) -> Result<()> {
     let path = paths.log();
     let keep = std::fs::metadata(&path).is_ok_and(|data| data.len() < MAX_LOG);
     let file = match keep {
         true => OpenOptions::new().append(true).open(&path)?,
-        false => platform::private_file(&path)?,
+        false => private_file(&path)?,
     };
     let _ = LOG.set(Mutex::new(file));
     Ok(())
@@ -53,19 +56,4 @@ fn open_log(paths: &platform::Paths) -> Result<()> {
 /// A panic in one thread must not take every session down with it.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Starts `mustercode daemon run` so that it outlives this program.
-pub fn start_detached() -> Result<()> {
-    let mut command = Command::new(std::env::current_exe()?);
-    command.args(["daemon", "run"]);
-    // Do not keep a directory in use that the user may want to remove.
-    if let Some(home) = std::env::home_dir().filter(|home| home.is_dir()) {
-        command.current_dir(home);
-    }
-    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    platform::detach(&mut command);
-    let mut child = command.spawn()?;
-    std::thread::spawn(move || child.wait());
-    Ok(())
 }

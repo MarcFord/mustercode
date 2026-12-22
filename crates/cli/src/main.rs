@@ -1,7 +1,6 @@
 //! The `mustercode` command: runs the daemon, and controls it from a terminal.
 
 mod attach;
-mod client;
 mod keys;
 
 use std::{
@@ -13,11 +12,9 @@ use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand};
 use mustercode_daemon::{agents, environment, platform};
 use mustercode_protocol::{
-    Content, Event, Item, Kind, Outcome, Request, Response, Screen, SessionId, SessionInfo,
-    SessionSpec, State, TerminalSize, Transcript,
+    Client, Content, Event, Item, Kind, Outcome, Overview, Request, Response, Screen, SessionId,
+    SessionInfo, SessionSpec, State, TerminalSize, Transcript, own_session,
 };
-
-use crate::client::Client;
 
 /// Run and watch many coding agents. Without a command, lists the sessions.
 #[derive(Parser)]
@@ -48,6 +45,9 @@ enum Command {
         /// Directory to start in [default: this one]
         #[arg(long)]
         cwd: Option<PathBuf>,
+        /// Add it to the task of this session, instead of starting a new task
+        #[arg(long, value_name = "SESSION")]
+        with: Option<String>,
         /// Do not attach
         #[arg(long, short)]
         detach: bool,
@@ -73,6 +73,17 @@ enum Command {
         /// Wait until the agent has finished or needs you
         #[arg(long)]
         wait: bool,
+    },
+    /// List earlier prompts, newest first
+    History {
+        /// Only those that contain this
+        #[arg(default_value = "")]
+        contains: String,
+        /// Of every project, not only this one
+        #[arg(long)]
+        all: bool,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
     },
     /// Answer an agent's permission request. `read` shows the choices
     Answer { session: String, request: u64, option: String },
@@ -117,7 +128,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Command::New { acp, name, cwd, detach, command } => {
+        Command::New { acp, name, cwd, with, detach, command } => {
             let cwd = std::path::absolute(cwd.unwrap_or(std::env::current_dir()?))?;
             let command = match command.is_empty() {
                 true if acp => bail!("give the agent's command"),
@@ -130,8 +141,9 @@ fn main() -> Result<()> {
                 _ => TerminalSize::default(),
             };
             let kind = if acp { Kind::Acp } else { Kind::Terminal };
-            let mut client = Client::connect_or_start()?;
-            let spec = SessionSpec { kind, command, cwd, name };
+            let task = with.map(|other| find(&other)).transpose()?.map(|(_, info)| info.task);
+            let mut client = Client::connect_or_start(&std::env::current_exe()?)?;
+            let spec = SessionSpec { kind, command, cwd, name, task };
             let Response::Started { session } = client.call(Request::Start { spec, size })? else {
                 bail!("unexpected answer");
             };
@@ -185,6 +197,24 @@ fn main() -> Result<()> {
                 stopped || info.turns > before.turns || info.state == State::NeedsYou
             })
         }
+        Command::History { contains, all, limit } => {
+            let mut client = Client::connect()?.context("the daemon is not running")?;
+            let here = std::env::current_dir()?;
+            let projects = overview(&mut client)?.projects.into_iter().map(|project| project.path);
+            let project = projects
+                .filter(|path| here.starts_with(path))
+                .max_by_key(|path| path.components().count());
+            let project = if all { None } else { Some(project.unwrap_or(here)) };
+            let Response::Prompts(prompts) =
+                client.call(Request::Prompts { project, contains, limit })?
+            else {
+                bail!("unexpected answer");
+            };
+            for prompt in prompts {
+                println!("{}\n", safe(&prompt.text));
+            }
+            Ok(())
+        }
         Command::Answer { session, request, option } => {
             act(&session, |session| Request::Answer { session, request, option })
         }
@@ -211,7 +241,7 @@ fn daemon(command: DaemonCommand) -> Result<()> {
     match command {
         DaemonCommand::Run => mustercode_daemon::run(),
         DaemonCommand::Start => {
-            Client::connect_or_start()?;
+            Client::connect_or_start(&std::env::current_exe()?)?;
             Ok(())
         }
         DaemonCommand::Status => {
@@ -226,7 +256,7 @@ fn daemon(command: DaemonCommand) -> Result<()> {
         }
         DaemonCommand::Stop => {
             // Without a greeting, so that this also stops a different version.
-            let greeted = client::own_session().is_some();
+            let greeted = own_session().is_some();
             let client = if greeted { Client::connect()? } else { Client::open()? };
             let Some(mut client) = client else {
                 println!("not running");
@@ -243,7 +273,7 @@ fn daemon(command: DaemonCommand) -> Result<()> {
 }
 
 fn hook() -> Result<()> {
-    let session = client::own_session().context("not in a session")?;
+    let session = own_session().context("not in a session")?;
     let input = serde_json::from_reader(std::io::stdin().lock())?;
     let mut client = Client::connect()?.context("no daemon")?;
     client.call(Request::Report { session, report: agents::report_from_hook(&input) })?;
@@ -262,11 +292,15 @@ fn act(session: &str, request: impl FnOnce(SessionId) -> Request) -> Result<()> 
     Ok(())
 }
 
-fn sessions(client: &mut Client) -> Result<Vec<SessionInfo>> {
+fn overview(client: &mut Client) -> Result<Overview> {
     match client.call(Request::Watch)? {
-        Response::Sessions(sessions) => Ok(sessions),
+        Response::Overview(overview) => Ok(overview),
         _ => bail!("unexpected answer"),
     }
+}
+
+fn sessions(client: &mut Client) -> Result<Vec<SessionInfo>> {
+    Ok(overview(client)?.sessions)
 }
 
 /// Finds a session by its number or its name.
@@ -299,8 +333,8 @@ fn wait_until(
             return Ok(());
         }
         sessions = loop {
-            if let Event::Sessions(sessions) = client.receiver.event()? {
-                break sessions;
+            if let Event::Overview(overview) = client.receiver.event()? {
+                break overview.sessions;
             }
         };
     }

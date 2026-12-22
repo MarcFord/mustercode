@@ -5,7 +5,7 @@
 
 use std::{
     collections::BTreeMap,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -15,8 +15,8 @@ use std::{
 
 use anyhow::{Context as _, Result, bail};
 use mustercode_protocol::{
-    Content, DIR_VARIABLE, Frame, Kind, Report, SESSION_VARIABLE, SessionId, SessionInfo,
-    SessionSpec, State, TerminalSize,
+    Ask, Content, DIR_VARIABLE, Frame, Kind, Overview, PastPrompt, Paths, Project, Report,
+    SESSION_VARIABLE, SessionId, SessionInfo, SessionSpec, State, TaskId, TaskInfo, TerminalSize,
 };
 
 use crate::{
@@ -24,9 +24,11 @@ use crate::{
     agents::{self, Restore},
     detect::{Detector, Reading},
     environment::{Environment, UserEnvironment},
-    lock, platform,
-    platform::Paths,
+    lock,
+    notify::{self, Notification},
+    platform, prompts,
     server::Clients,
+    settings::Settings,
     store::{self, Saved, SavedSession},
     terminal::{Launch, Terminal, TerminalEvent, Trim},
     track::Tracker,
@@ -50,9 +52,11 @@ pub struct Daemon {
     pub clients: Clients,
     exe: String,
     environment: UserEnvironment,
+    settings: Settings,
     detector: Detector,
     sessions: Mutex<Sessions>,
     saving: Mutex<()>,
+    prompts: Mutex<()>,
     look: Signal,
     stopping: AtomicBool,
 }
@@ -61,10 +65,14 @@ pub struct Daemon {
 struct Sessions {
     last_id: SessionId,
     all: BTreeMap<SessionId, Session>,
+    projects: Vec<Project>,
+    last_task: TaskId,
+    tasks: BTreeMap<TaskId, TaskInfo>,
 }
 
 struct Session {
     spec: SessionSpec,
+    task: TaskId,
     size: TerminalSize,
     /// Kept after the program has ended, so that its output can be read.
     program: Option<Program>,
@@ -78,7 +86,13 @@ struct Session {
     foreground: Option<Foreground>,
     tracker: Tracker,
     unattended: Option<bool>,
+    asks: Vec<Ask>,
     note: Option<String>,
+    /// A prompt that is still being written.
+    draft: String,
+    /// The state that everyone was last told, and since when it has been so.
+    announced: State,
+    since: u64,
 }
 
 #[derive(Clone)]
@@ -137,10 +151,11 @@ impl Signal {
 }
 
 impl Session {
-    fn new(spec: SessionSpec, size: TerminalSize) -> Self {
+    fn new(spec: SessionSpec, task: TaskId, size: TerminalSize) -> Self {
         Self {
             agent: agents::identify(&spec.command),
             spec,
+            task,
             size,
             program: None,
             generation: 0,
@@ -151,8 +166,39 @@ impl Session {
             foreground: None,
             tracker: Tracker::default(),
             unattended: None,
+            asks: vec![],
             note: None,
+            draft: String::new(),
+            announced: State::Unknown,
+            since: prompts::seconds(),
         }
+    }
+
+    fn state(&self) -> State {
+        if self.ended.is_some() { State::Exited } else { self.tracker.state }
+    }
+
+    /// What to tell a user who is not looking at it.
+    fn news(&self, project: &Project) -> Option<Notification> {
+        if self.spec.kind == Kind::Terminal && self.agent.is_none() {
+            return None;
+        }
+        let text = match (self.state(), &self.ended) {
+            (State::NeedsYou, _) => match self.asks.first() {
+                Some(ask) => format!("Needs you: {}", ask.title),
+                None => "Needs you".into(),
+            },
+            (State::Done, _) => "Finished".into(),
+            (_, Some(Ended { code: Some(code @ 1..), .. })) => format!("Ended with error {code}"),
+            _ => return None,
+        };
+        let name = self.spec.name.as_ref().or(self.title.as_ref()).cloned();
+        let name = name.unwrap_or_else(|| self.agent.unwrap_or("Agent").to_owned());
+        let short = |text: &str| text.chars().filter(|c| !c.is_control()).take(MAX_TITLE).collect();
+        Some(Notification {
+            title: short(&format!("{name} · {}", project.name())),
+            text: short(&text),
+        })
     }
 
     fn info(&self, id: SessionId) -> SessionInfo {
@@ -164,13 +210,16 @@ impl Session {
         };
         SessionInfo {
             id,
+            task: self.task,
             kind: self.spec.kind,
             command: self.spec.command.clone(),
             cwd: self.spec.cwd.clone(),
             name: self.spec.name.clone(),
             title: self.title.clone(),
             agent: self.agent.map(Into::into),
-            state: if ended.is_some() { State::Exited } else { self.tracker.state },
+            state: self.state(),
+            since: self.since,
+            asks: self.asks.clone(),
             turns: self.tracker.turns,
             unattended: self.unattended.filter(|_| ended.is_none()),
             pid: pid.filter(|_| ended.is_none()),
@@ -192,9 +241,16 @@ impl Daemon {
             let _ = std::fs::rename(paths.sessions(), paths.sessions().with_extension("damaged"));
             Saved::default()
         });
-        let mut sessions = Sessions { last_id: saved.last_id, ..Sessions::default() };
+        let mut sessions = Sessions {
+            last_id: saved.last_id,
+            projects: saved.projects,
+            last_task: saved.last_task,
+            tasks: saved.tasks.into_iter().map(|task| (task.id, task)).collect(),
+            ..Sessions::default()
+        };
         for old in saved.sessions {
-            let mut session = Session::new(old.spec, old.size);
+            let task = sessions.task_for(&old.spec);
+            let mut session = Session::new(old.spec, task, old.size);
             session.conversation = old.conversation;
             if old.ended {
                 session.ended = Some(Ended { code: None, at: Instant::now(), earlier: true });
@@ -205,12 +261,14 @@ impl Daemon {
         }
         Ok(Arc::new(Self {
             detector: Detector::load(&paths.config.join("rules")),
+            settings: Settings::load(&paths.settings()),
             exe: exe.to_str().context("the program's path is not valid text")?.to_owned(),
             paths,
             clients: Clients::default(),
             environment: UserEnvironment::default(),
             sessions: Mutex::new(sessions),
             saving: Mutex::default(),
+            prompts: Mutex::default(),
             look: Signal::default(),
             stopping: AtomicBool::new(false),
         }))
@@ -242,8 +300,47 @@ impl Daemon {
         });
     }
 
-    pub fn list(&self) -> Vec<SessionInfo> {
-        lock(&self.sessions).all.iter().map(|(id, session)| session.info(*id)).collect()
+    pub fn overview(&self) -> Overview {
+        let sessions = lock(&self.sessions);
+        Overview {
+            projects: sessions.projects.clone(),
+            tasks: sessions.tasks.values().cloned().collect(),
+            sessions: sessions.all.iter().map(|(id, session)| session.info(*id)).collect(),
+        }
+    }
+
+    /// Tells the clients that something changed, and the user what they should
+    /// know. Everything that changes a session ends with this.
+    fn publish(&self) {
+        let mut news = Vec::new();
+        {
+            let mut sessions = lock(&self.sessions);
+            let Sessions { all, tasks, .. } = &mut *sessions;
+            for (id, session) in all {
+                if session.state() != State::NeedsYou {
+                    session.asks.clear();
+                }
+                if session.state() == session.announced {
+                    continue;
+                }
+                let looking = self.clients.are_looking_at(*id);
+                if !looking && let Some(task) = tasks.get(&session.task) {
+                    news.extend(session.news(&Project { path: task.project.clone() }));
+                }
+                if looking {
+                    session.tracker.seen();
+                }
+                session.announced = session.state();
+                session.since = prompts::seconds();
+            }
+        }
+        self.clients.overview_changed();
+        if self.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        for notification in news {
+            notify::show(&notification, &self.settings, self.environment.get());
+        }
     }
 
     pub fn content(&self, id: SessionId, position: Position) -> Result<(Content, Position)> {
@@ -277,14 +374,19 @@ impl Daemon {
         check_size(size)?;
         let id = {
             let mut sessions = lock(&self.sessions);
+            if let Some(task) = spec.task.filter(|task| !sessions.tasks.contains_key(task)) {
+                bail!("no task {task}");
+            }
+            let task = sessions.task_for(&spec);
             sessions.last_id += 1;
             let id = sessions.last_id;
-            sessions.all.insert(id, Session::new(spec.clone(), size));
+            let spec = SessionSpec { task: Some(task), ..spec.clone() };
+            sessions.all.insert(id, Session::new(spec, task, size));
             id
         };
         if let Err(error) = self.launch(id, spec.command, None) {
-            lock(&self.sessions).all.remove(&id);
-            self.clients.sessions_changed();
+            lock(&self.sessions).remove(id);
+            self.publish();
             return Err(error);
         }
         self.save();
@@ -328,7 +430,7 @@ impl Daemon {
             session.end(None);
             session.note = Some(problem);
         });
-        self.clients.sessions_changed();
+        self.publish();
     }
 
     /// `conversation` is one that an ACP agent should load.
@@ -386,7 +488,7 @@ impl Daemon {
                     session.end(None);
                     session.note = Some(format!("{error:#}"));
                 });
-                self.clients.sessions_changed();
+                self.publish();
                 return Err(error);
             }
         };
@@ -395,7 +497,7 @@ impl Daemon {
             // Closed while it was starting.
             program.hang_up();
         }
-        self.clients.sessions_changed();
+        self.publish();
         self.clients.content_changed(id);
         self.look.raise();
         Ok(())
@@ -453,7 +555,7 @@ impl Daemon {
                     changed
                 });
                 if changed == Some(true) {
-                    self.clients.sessions_changed();
+                    self.publish();
                 }
             }
             TerminalEvent::Exited(code) => self.ended(id, from, code, None),
@@ -465,6 +567,9 @@ impl Daemon {
             AcpEvent::Items => return self.clients.content_changed(id),
             AcpEvent::State(state) => {
                 self.hear(id, from, |session| session.tracker.set(state));
+            }
+            AcpEvent::Asks(asks) => {
+                self.hear(id, from, |session| session.asks = asks);
             }
             AcpEvent::Conversation(conversation) => {
                 self.hear(id, from, |session| session.conversation = Some(conversation));
@@ -478,7 +583,7 @@ impl Daemon {
                 return self.ended(id, from, code, error.as_deref().and_then(clean_title));
             }
         }
-        self.clients.sessions_changed();
+        self.publish();
     }
 
     fn ended(self: &Arc<Self>, id: SessionId, from: u64, code: Option<i32>, note: Option<String>) {
@@ -489,7 +594,7 @@ impl Daemon {
         if heard.is_none() {
             return;
         }
-        self.clients.sessions_changed();
+        self.publish();
         let this = self.clone();
         std::thread::spawn(move || {
             std::thread::sleep(ENDING_IS_FINAL + Duration::from_millis(100));
@@ -567,7 +672,7 @@ impl Daemon {
             });
         }
         if changed {
-            self.clients.sessions_changed();
+            self.publish();
         }
         again
     }
@@ -595,6 +700,37 @@ impl Daemon {
     }
 
     pub fn prompt(&self, id: SessionId, text: String) -> Result<()> {
+        self.send_prompt(id, text.clone())?;
+        let project = {
+            let mut sessions = lock(&self.sessions);
+            let Some(session) = sessions.all.get_mut(&id) else { return Ok(()) };
+            session.draft.clear();
+            let task = session.task;
+            sessions.tasks.get(&task).map(|task| task.project.clone())
+        };
+        let _one_at_a_time = lock(&self.prompts);
+        let added = project.map_or(Ok(()), |project| {
+            prompts::add(&self.paths.prompts(), project, text.trim(), self.environment.get())
+        });
+        if added.is_err() {
+            crate::log(format_args!("could not add to the prompt history"));
+        }
+        Ok(())
+    }
+
+    pub fn prompts(&self, project: Option<&Path>, contains: &str, limit: usize) -> Vec<PastPrompt> {
+        prompts::find(&self.paths.prompts(), project, contains, limit)
+    }
+
+    pub fn set_draft(&self, id: SessionId, text: String) -> Result<()> {
+        self.with(id, |session| session.draft = text)
+    }
+
+    pub fn draft(&self, id: SessionId) -> Result<String> {
+        self.with(id, |session| session.draft.clone())
+    }
+
+    fn send_prompt(&self, id: SessionId, text: String) -> Result<()> {
         if text.trim().is_empty() {
             bail!("the prompt is empty");
         }
@@ -646,7 +782,7 @@ impl Daemon {
 
     pub fn seen(&self, id: SessionId) -> Result<()> {
         self.with(id, |session| session.tracker.seen())?;
-        self.clients.sessions_changed();
+        self.publish();
         Ok(())
     }
 
@@ -656,6 +792,9 @@ impl Daemon {
                 session.tracker.report(state);
             }
             session.unattended = report.unattended.or(session.unattended);
+            if let Some(title) = report.asks {
+                session.asks = vec![Ask { title, request: None, options: vec![] }];
+            }
             let new = report.conversation.is_some() && report.conversation != session.conversation;
             if new {
                 session.conversation = report.conversation;
@@ -665,22 +804,22 @@ impl Daemon {
         if save {
             self.save();
         }
-        self.clients.sessions_changed();
+        self.publish();
         Ok(())
     }
 
     pub fn rename(&self, id: SessionId, name: Option<String>) -> Result<()> {
         self.with(id, |session| session.spec.name = name)?;
         self.save();
-        self.clients.sessions_changed();
+        self.publish();
         Ok(())
     }
 
     pub fn close(&self, id: SessionId) -> Result<()> {
-        let session = lock(&self.sessions).all.remove(&id);
+        let session = lock(&self.sessions).remove(id);
         let session = session.with_context(|| format!("no session {id}"))?;
         self.save();
-        self.clients.sessions_changed();
+        self.publish();
         if let (Some(program), None) = (session.program, session.ended) {
             program.hang_up();
             std::thread::spawn(move || {
@@ -690,6 +829,50 @@ impl Daemon {
                 platform::release_memory();
             });
         }
+        Ok(())
+    }
+
+    pub fn rename_task(&self, id: TaskId, name: Option<String>) -> Result<()> {
+        let mut sessions = lock(&self.sessions);
+        sessions.tasks.get_mut(&id).with_context(|| format!("no task {id}"))?.name = name;
+        drop(sessions);
+        self.save();
+        self.publish();
+        Ok(())
+    }
+
+    pub fn close_task(&self, id: TaskId) -> Result<()> {
+        let sessions: Vec<SessionId> = {
+            let sessions = lock(&self.sessions);
+            let part = sessions.all.iter().filter(|(_, session)| session.task == id);
+            part.map(|(id, _)| *id).collect()
+        };
+        if sessions.is_empty() {
+            bail!("no task {id}");
+        }
+        sessions.into_iter().try_for_each(|id| self.close(id))
+    }
+
+    pub fn open_project(&self, path: &Path) -> Result<()> {
+        if !path.is_absolute() || !path.is_dir() {
+            bail!("{} is not a directory", path.display());
+        }
+        lock(&self.sessions).open_project(project_of(path));
+        self.save();
+        self.publish();
+        Ok(())
+    }
+
+    pub fn close_project(&self, path: &Path) -> Result<()> {
+        {
+            let mut sessions = lock(&self.sessions);
+            if sessions.tasks.values().any(|task| task.project == path) {
+                bail!("close the project's tasks first");
+            }
+            sessions.projects.retain(|project| project.path != path);
+        }
+        self.save();
+        self.publish();
         Ok(())
     }
 
@@ -726,12 +909,54 @@ impl Daemon {
                     .as_ref()
                     .is_some_and(|ended| ended.earlier || ended.at.elapsed() >= ENDING_IS_FINAL),
             };
-            Saved { last_id: sessions.last_id, sessions: sessions.all.iter().map(save).collect() }
+            Saved {
+                last_id: sessions.last_id,
+                sessions: sessions.all.iter().map(save).collect(),
+                projects: sessions.projects.clone(),
+                last_task: sessions.last_task,
+                tasks: sessions.tasks.values().cloned().collect(),
+            }
         };
         if let Err(error) = store::save(&self.paths.sessions(), &saved) {
             crate::log(format_args!("could not save the sessions: {error:#}"));
         }
     }
+}
+
+impl Sessions {
+    /// The task a new session belongs to, which is a new one if it names none.
+    fn task_for(&mut self, spec: &SessionSpec) -> TaskId {
+        if let Some(task) = spec.task.filter(|task| self.tasks.contains_key(task)) {
+            return task;
+        }
+        let project = project_of(&spec.cwd);
+        self.open_project(project.clone());
+        self.last_task += 1;
+        let id = self.last_task;
+        self.tasks.insert(id, TaskInfo { id, project, name: None });
+        id
+    }
+
+    fn open_project(&mut self, path: PathBuf) {
+        if self.projects.iter().all(|project| project.path != path) {
+            self.projects.push(Project { path });
+        }
+    }
+
+    /// A task ends with its last session.
+    fn remove(&mut self, id: SessionId) -> Option<Session> {
+        let session = self.all.remove(&id)?;
+        if self.all.values().all(|other| other.task != session.task) {
+            self.tasks.remove(&session.task);
+        }
+        Some(session)
+    }
+}
+
+/// The repository that a directory is in, or the directory itself.
+fn project_of(directory: &Path) -> PathBuf {
+    let repository = directory.ancestors().find(|path| path.join(".git").exists());
+    repository.unwrap_or(directory).to_owned()
 }
 
 impl Program {

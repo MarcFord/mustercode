@@ -38,6 +38,8 @@ fn claude(arguments: &[String]) {
             "session_id": "conversation-1",
             "permission_mode": "default",
             "source": "startup",
+            "tool_name": "Bash",
+            "tool_input": { "command": "make" },
         });
         write!(child.stdin.take().unwrap(), "{input}").unwrap();
         child.wait().unwrap();

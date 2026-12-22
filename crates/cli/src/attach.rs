@@ -24,11 +24,9 @@ use crossterm::{
     },
 };
 use mustercode_protocol::{
-    Color as CellColor, Content, Event, Frame, Kind, Request, Response, SessionId, State, Style,
-    TerminalSize,
+    Client, Color as CellColor, Content, Event, Frame, Kind, Overview, Request, Response, Sender,
+    SessionId, State, Style, TerminalSize,
 };
-
-use crate::client::{Client, Sender};
 
 struct Screen;
 
@@ -56,7 +54,7 @@ struct Modes {
 
 /// Returns why it ended.
 pub fn attach(mut client: Client, session: SessionId) -> Result<&'static str> {
-    let Response::Sessions(sessions) = client.call(Request::Watch)? else {
+    let Response::Overview(Overview { sessions, .. }) = client.call(Request::Watch)? else {
         bail!("unexpected answer");
     };
     let info = sessions.iter().find(|info| info.id == session).context("no such session")?;
@@ -70,7 +68,7 @@ pub fn attach(mut client: Client, session: SessionId) -> Result<&'static str> {
         client.call(Request::Resize { session, size: size()? })?;
     }
     client.call(Request::Attach { session })?;
-    client.call(Request::Seen { session })?;
+    client.call(Request::Look { session: Some(session) })?;
 
     let modes = Arc::new(Modes::default());
     let ending = Arc::new(Mutex::new(None));
@@ -102,7 +100,7 @@ pub fn attach(mut client: Client, session: SessionId) -> Result<&'static str> {
                 shown = Some(size);
             }
             Ok(Event::Content { .. }) => {}
-            Ok(Event::Sessions(sessions)) => {
+            Ok(Event::Overview(Overview { sessions, .. })) => {
                 match sessions.iter().find(|info| info.id == session) {
                     None => break Ok("closed"),
                     Some(info) if alive && info.state == State::Exited => break Ok("exited"),

@@ -1,55 +1,4 @@
-use std::{
-    fs::{self, File, OpenOptions},
-    io,
-    os::unix::{
-        fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _},
-        process::CommandExt as _,
-    },
-    path::{Path, PathBuf},
-    process::Command,
-};
-
-use super::Paths;
-
-pub fn default_paths() -> Option<Paths> {
-    let home = std::env::home_dir()?;
-    let from = |variable: &str| {
-        std::env::var_os(variable).map(PathBuf::from).filter(|path| path.is_absolute())
-    };
-    let config = from("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config")).join("mustercode");
-    if cfg!(target_os = "macos") {
-        let state = home.join("Library/Application Support/Mustercode");
-        return Some(Paths { state, config });
-    }
-    let state = from("XDG_STATE_HOME").unwrap_or_else(|| home.join(".local/state"));
-    let state = state.join("mustercode");
-    Some(Paths { state, config })
-}
-
-pub fn private_dir(path: &Path) -> io::Result<()> {
-    fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-}
-
-pub fn private_file(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    Ok(file)
-}
-
-/// Runs the command in its own session: closing the terminal or window that
-/// started it does not end it, and it cannot read from that terminal.
-pub fn detach(command: &mut Command) {
-    // SAFETY: `setsid` may be called between fork and exec.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        })
-    };
-}
+use std::{os::unix::process::CommandExt as _, process::Command};
 
 /// Lets [`hang_up`] and [`kill`] reach the processes the command starts.
 pub fn own_group(command: &mut Command) {
@@ -79,7 +28,7 @@ pub fn kill(group: u32) {
 /// The program and arguments of a running process.
 #[cfg(target_os = "linux")]
 pub fn command_line(pid: u32) -> Option<Vec<String>> {
-    let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     let words = bytes.split(|byte| *byte == 0).filter(|word| !word.is_empty());
     Some(words.map(|word| String::from_utf8_lossy(word).into_owned()).collect())
 }
@@ -100,7 +49,7 @@ pub fn login_shell(program: &str, argument: &str) -> Option<Command> {
     let quoted = format!("'{}'", program.replace('\'', r"'\''"));
     let mut command = Command::new(shell);
     command.args(["-i", "-l", "-c", &format!("{quoted} {argument}")]);
-    detach(&mut command);
+    mustercode_protocol::detach(&mut command);
     Some(command)
 }
 

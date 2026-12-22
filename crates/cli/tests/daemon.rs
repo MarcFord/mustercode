@@ -9,8 +9,8 @@ use std::{
 };
 
 use mustercode_protocol::{
-    Call, Content, DIR_VARIABLE, PROTOCOL, Request, SESSION_VARIABLE, SessionInfo, State, connect,
-    send,
+    Call, Content, DIR_VARIABLE, Overview, PROTOCOL, Request, Response, SESSION_VARIABLE,
+    ServerMessage, SessionInfo, State, connect, receive, send,
 };
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -55,10 +55,49 @@ fn text(output: &[u8]) -> String {
 }
 
 impl Daemon {
+    /// Tests must not show notifications. This writes them to a file instead.
+    fn quiet(self) -> Self {
+        let settings = match cfg!(windows) {
+            true => "notifications = false".to_owned(),
+            false => {
+                let script = r#"printf '%s|%s\n' "$1" "$2" >> "$0""#;
+                let told = self.path().join("told");
+                format!("notify_command = {:?}", ["sh", "-c", script, told.to_str().unwrap()])
+            }
+        };
+        std::fs::write(self.path().join("config.toml"), settings).unwrap();
+        self
+    }
+
+    fn client(&self) -> mustercode_protocol::Stream {
+        let mut stream = connect(&self.path().join("daemon.sock")).unwrap();
+        self.ask(&mut stream, Request::Hello { protocol: PROTOCOL, session: None });
+        stream
+    }
+
+    /// Sends a request and returns its answer, skipping events.
+    fn ask(&self, stream: &mut mustercode_protocol::Stream, request: Request) -> Response {
+        send(stream, &Call { id: 1, request }).unwrap();
+        let mut reader = std::io::BufReader::new(&*stream);
+        loop {
+            match receive(&mut reader).unwrap().unwrap() {
+                ServerMessage::Reply { result, .. } => return result.unwrap(),
+                ServerMessage::Event(_) => {}
+            }
+        }
+    }
+
+    fn overview(&self) -> Overview {
+        match self.ask(&mut self.client(), Request::Watch) {
+            Response::Overview(overview) => overview,
+            other => panic!("{other:?}"),
+        }
+    }
+
     fn new() -> Self {
         // The default directory on macOS makes the socket's path too long.
         let base = if cfg!(target_os = "macos") { "/tmp".into() } else { std::env::temp_dir() };
-        Self { dir: tempfile::Builder::new().prefix("mc").tempdir_in(base).unwrap() }
+        Self { dir: tempfile::Builder::new().prefix("mc").tempdir_in(base).unwrap() }.quiet()
     }
 
     fn path(&self) -> &Path {
@@ -147,12 +186,9 @@ impl Daemon {
     }
 
     fn pid(&self) -> u32 {
-        use mustercode_protocol::{Response, ServerMessage, receive};
         let mut stream = connect(&self.path().join("daemon.sock")).unwrap();
-        let request = Request::Hello { protocol: PROTOCOL, session: None };
-        send(&mut stream, &Call { id: 1, request }).unwrap();
-        match receive(&mut std::io::BufReader::new(stream)).unwrap() {
-            Some(ServerMessage::Reply { result: Ok(Response::Hello { pid, .. }), .. }) => pid,
+        match self.ask(&mut stream, Request::Hello { protocol: PROTOCOL, session: None }) {
+            Response::Hello { pid, .. } => pid,
             other => panic!("{other:?}"),
         }
     }
@@ -432,4 +468,85 @@ fn a_prompt_is_noticed_at_any_moment() {
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(daemon.info("1").state, State::NeedsYou, "second, {wait}");
     }
+}
+
+#[test]
+fn sessions_belong_to_tasks_and_projects() {
+    let daemon = Daemon::new();
+    let inner = daemon.path().join("repo/src");
+    std::fs::create_dir_all(&inner).unwrap();
+    std::fs::create_dir(daemon.path().join("repo/.git")).unwrap();
+    daemon.run(&["new", "--cwd", inner.to_str().unwrap(), "--", shell()]);
+    daemon.run(&["new", "--with", "1", "--", shell()]);
+    daemon.run(&["new", "--", shell()]);
+
+    let overview = daemon.overview();
+    let names: Vec<_> = overview.projects.iter().map(|project| project.name()).collect();
+    assert_eq!(names[0], "repo");
+    assert_eq!(names.len(), 2);
+    let tasks: Vec<_> = overview.sessions.iter().map(|session| session.task).collect();
+    assert_eq!(tasks, [1, 1, 2]);
+    assert_eq!(overview.tasks[0].project, overview.projects[0].path);
+
+    let mut client = daemon.client();
+    daemon.ask(&mut client, Request::RenameTask { task: 1, name: Some("Login".into()) });
+    daemon.run(&["daemon", "stop"]);
+    daemon.run(&["daemon", "start"]);
+    let overview = daemon.overview();
+    assert_eq!(overview.tasks[0].name.as_deref(), Some("Login"));
+
+    // A task ends with its last session. The project stays until it is closed.
+    let mut client = daemon.client();
+    daemon.ask(&mut client, Request::CloseTask { task: 1 });
+    let overview = daemon.overview();
+    assert_eq!((overview.tasks.len(), overview.projects.len()), (1, 2));
+    let path = overview.projects[0].path.clone();
+    daemon.ask(&mut client, Request::CloseProject { path });
+    assert_eq!(daemon.overview().projects.len(), 1);
+}
+
+#[test]
+fn prompts_and_drafts_are_kept() {
+    let daemon = Daemon::new();
+    let claude = daemon.fake("claude");
+    daemon.run(&["new", "--", &claude]);
+    daemon.until_shows("1", "ready");
+    let mut client = daemon.client();
+    daemon.ask(&mut client, Request::SetDraft { session: 1, text: "half a th".into() });
+    let draft = daemon.ask(&mut daemon.client(), Request::Draft { session: 1 });
+    assert_eq!(draft, Response::Text("half a th".into()));
+
+    daemon.run(&["prompt", "--wait", "1", "first thing"]);
+    daemon.run(&["prompt", "--wait", "1", "second thing"]);
+    assert_eq!(daemon.run(&["history"]), "second thing\n\nfirst thing");
+    assert_eq!(daemon.run(&["history", "FIRST"]), "first thing");
+    let draft = daemon.ask(&mut client, Request::Draft { session: 1 });
+    assert_eq!(draft, Response::Text(String::new()));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_user_is_told_unless_they_are_looking() {
+    let daemon = Daemon::new();
+    let claude = daemon.fake("claude");
+    daemon.run(&["new", "--name", "api", "--", &claude]);
+    daemon.until_shows("1", "ready");
+    let told = || std::fs::read_to_string(daemon.path().join("told")).unwrap_or_default();
+    let project = daemon.overview().projects[0].name();
+
+    daemon.run(&["prompt", "--wait", "1", "ask me"]);
+    let expected = format!("api · {project}|Needs you: Bash: make\n");
+    daemon.until("the question", || (told() == expected).then_some(()));
+    assert_eq!(daemon.info("1").asks[0].title, "Bash: make");
+    daemon.run(&["send", "1", "y\r"]);
+    daemon.until("the end", || told().ends_with("|Finished\n").then_some(()));
+
+    let mut window = daemon.client();
+    daemon.ask(&mut window, Request::Look { session: Some(1) });
+    let before = told();
+    daemon.run(&["prompt", "--wait", "1", "hello"]);
+    // Watched to its end, so there is nothing left to look at.
+    daemon.until_state("1", State::Idle);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(told(), before);
 }

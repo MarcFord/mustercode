@@ -438,7 +438,6 @@ dependencies = [
  "tempfile",
  "toml",
  "which",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -446,9 +445,11 @@ name = "mustercode-protocol"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libc",
  "serde",
  "serde_json",
  "uds_windows",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
