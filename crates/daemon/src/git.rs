@@ -321,6 +321,19 @@ impl Git<'_> {
         Ok(list.lines().map(str::to_owned).collect())
     }
 
+    /// Without those that are ignored. A very long list is cut.
+    pub fn files(&self) -> Result<Vec<String>> {
+        let arguments = ["ls-files", "--cached", "--others", "--exclude-standard", "-z"];
+        let list = self.run(&arguments)?;
+        // The last one can be cut off, or empty.
+        let mut files: Vec<_> = list.split('\0').map(str::to_owned).collect();
+        files.pop();
+        files.sort_unstable();
+        // A file with a conflict is listed several times.
+        files.dedup();
+        Ok(files)
+    }
+
     fn check_branch(&self, name: &str) -> Result<()> {
         if name.starts_with('-') || !self.succeeds(&["check-ref-format", "--branch", name])? {
             bail!("{name:?} is not a name for a branch");
@@ -487,6 +500,7 @@ mod tests {
         git.stage(&["ü b.txt".into()], true).unwrap();
         let staged = git.changes(Some(&tree), &Against::Staged).unwrap();
         assert!(staged.staged && staged.patch.contains("+new"));
+        assert_eq!(git.files().unwrap(), ["a.txt", "ü b.txt"]);
         let log = git.log(10).unwrap();
         assert_eq!(log.iter().map(|c| c.subject.as_str()).collect::<Vec<_>>(), ["second", "first"]);
         let commit = git.changes(None, &Against::Commit(log[0].id.clone())).unwrap();

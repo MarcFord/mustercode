@@ -7,12 +7,15 @@
 extern crate gpui_kit as gpui;
 
 mod commands;
+mod editor;
 mod inbox;
 mod keys;
 mod link;
 mod model;
 mod pane;
+mod patch;
 mod picker;
+mod review;
 mod settings;
 mod sidebar;
 mod terminal;

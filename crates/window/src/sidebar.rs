@@ -84,6 +84,9 @@ impl Sidebar {
         let mut programs: Vec<String> = overview.sessions_of(id).map(session_program).collect();
         programs.dedup();
         let mut detail = programs.join(", ");
+        if programs.is_empty() {
+            detail = "Nothing is running".into();
+        }
         if has_agent {
             detail = format!("{} · {detail}", state_text(state));
         }

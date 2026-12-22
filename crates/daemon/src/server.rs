@@ -337,6 +337,7 @@ fn handle(
         Request::Commit { task, message, all } => daemon.commit(task, &message, all)?,
         Request::Log { task, limit } => return Ok(Response::Log(daemon.log(task, limit)?)),
         Request::Branches { task } => return Ok(Response::Branches(daemon.branches(task)?)),
+        Request::Files { task } => return Ok(Response::Files(daemon.files(task)?)),
         Request::SwitchBranch { task, branch, create } => {
             daemon.switch_branch(task, &branch, create)?;
         }

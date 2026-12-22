@@ -150,6 +150,10 @@ pub enum Request {
     Branches {
         task: TaskId,
     },
+    /// Lists the task's files, without those that git ignores.
+    Files {
+        task: TaskId,
+    },
     /// Renames the branch of a task that has a worktree.
     SwitchBranch {
         task: TaskId,
@@ -230,6 +234,7 @@ impl Request {
                 | Self::Commit { .. }
                 | Self::Log { .. }
                 | Self::Branches { .. }
+                | Self::Files { .. }
                 | Self::SwitchBranch { .. }
                 | Self::Update { .. }
                 | Self::AbortMerge { .. }
@@ -273,6 +278,7 @@ pub enum Response {
     Changes(Changes),
     Log(Vec<Commit>),
     Branches(Vec<String>),
+    Files(Vec<String>),
     Content(Content),
 }
 

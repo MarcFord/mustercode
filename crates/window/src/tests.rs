@@ -6,9 +6,9 @@ use std::{rc::Rc, sync::mpsc};
 
 use gpui_kit::{test::TestWindowExt as _, *};
 use mustercode_protocol::{
-    Agent, Ask, Call, Content, Event, Frame, Item, Kind, Overview, PastPrompt, PermissionOption,
-    Request, Response, Run as Cells, ServerMessage, SessionId, SessionInfo, State, Style,
-    Transcript,
+    Agent, Ask, Call, Changes, Comment, Content, Event, Frame, Item, Kind, Leftover, Overview,
+    PastPrompt, PermissionOption, Request, Response, Review, Run as Cells, ServerMessage,
+    SessionId, SessionInfo, State, Style, Transcript, Unfinished, Worktree,
 };
 
 use crate::{
@@ -333,4 +333,173 @@ fn draws_a_terminal(cx: &mut TestAppContext) {
     test.content(1, Content::Frame(frame), cx);
     let shown = cx.read(|cx| test.workspace.read(cx).overview.clone());
     assert_eq!(shown, Rc::new(three()));
+}
+
+const PATCH: &str = "\
+diff --git a/a.rs b/a.rs
+--- a/a.rs
++++ b/a.rs
+@@ -1,2 +1,2 @@
+-one
++two
+ same
+@@ -20,1 +20,2 @@
+ same
++added
+";
+
+impl Test {
+    /// Opens the review and answers with two changes.
+    fn review(&self, cx: &mut TestAppContext) {
+        self.run(Command::Review, cx);
+        let changes = Changes { patch: PATCH.into(), uncommitted: true, ..Changes::default() };
+        let asks = |request: &Request| matches!(request, Request::Changes { .. });
+        self.answer(asks, Response::Changes(changes), cx);
+        self.asked();
+    }
+
+    fn review_sent(&self) -> Option<Review> {
+        self.asked().into_iter().rev().find_map(|request| match request {
+            Request::SetReview { review, .. } => Some(review),
+            _ => None,
+        })
+    }
+}
+
+#[gpui_kit::test]
+fn changes_are_accepted_and_rejected_with_the_keyboard(cx: &mut TestAppContext) {
+    let test = Test::new(three(), cx);
+    test.review(cx);
+    let parts = crate::patch::split(PATCH);
+    test.press("a", cx);
+    assert_eq!(test.review_sent().unwrap().accepted, [parts[0].hash]);
+
+    // It went on to the next one.
+    test.press("r", cx);
+    let rejected =
+        Request::Apply { task: 1, patch: parts[1].patch(PATCH), staged: false, reverse: true };
+    let call = test.calls.try_iter().find(|call| call.request == rejected).unwrap();
+    test.message(ServerMessage::Reply { id: call.id, result: Ok(Response::Done) }, cx);
+    // What is there now is asked for again.
+    assert!(test.asked().iter().any(|request| matches!(request, Request::Changes { .. })));
+    test.press("u", cx);
+    let back =
+        Request::Apply { task: 1, patch: parts[1].patch(PATCH), staged: false, reverse: false };
+    assert!(test.asked().contains(&back));
+
+    // Letters reach the terminal again once the review is closed.
+    test.run(Command::Review, cx);
+    test.press("a", cx);
+    assert_eq!(inputs(test.asked()), "a");
+}
+
+#[gpui_kit::test]
+fn comments_are_kept_by_the_daemon_and_sent_to_the_agent(cx: &mut TestAppContext) {
+    let test = Test::new(three(), cx);
+    test.review(cx);
+    test.press("j", cx);
+    test.press("c", cx);
+    // While writing, letters are only letters.
+    test.type_text("rename it, a r", cx);
+    test.press(if cfg!(target_os = "macos") { "cmd-enter" } else { "ctrl-enter" }, cx);
+    let review = test.review_sent().unwrap();
+    let comment = Comment {
+        path: "a.rs".into(),
+        line: 21,
+        old: false,
+        quote: "added".into(),
+        text: "rename it, a r".into(),
+    };
+    assert_eq!(review.comments, [comment]);
+
+    let mut known = three();
+    known.tasks[0].review = review;
+    test.send(known, cx);
+    test.press("g", cx);
+    assert!(test.asked().contains(&Request::SendComments { task: 1, session: 1 }));
+}
+
+#[gpui_kit::test]
+fn a_commit_needs_a_message(cx: &mut TestAppContext) {
+    let test = Test::new(three(), cx);
+    test.review(cx);
+    let keys = if cfg!(target_os = "macos") { "cmd-shift-enter" } else { "ctrl-shift-enter" };
+    test.press(keys, cx);
+    assert!(!test.asked().iter().any(|request| matches!(request, Request::Commit { .. })));
+    test.type_text("Say two", cx);
+    test.press(keys, cx);
+    let commit = Request::Commit { task: 1, message: "Say two".into(), all: true };
+    assert!(test.asked().contains(&commit));
+}
+
+#[gpui_kit::test]
+fn the_review_follows_the_agent(cx: &mut TestAppContext) {
+    let test = Test::new(three(), cx);
+    test.review(cx);
+    let asks = |test: &Test| {
+        test.asked().iter().filter(|request| matches!(request, Request::Changes { .. })).count()
+    };
+    test.send(three(), cx);
+    assert_eq!(asks(&test), 0);
+    let mut finished = three();
+    finished.sessions[1].turns += 1;
+    test.send(finished, cx);
+    assert_eq!(asks(&test), 1);
+}
+
+#[gpui_kit::test]
+fn a_file_is_saved_but_never_over_another_change(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("a.txt");
+    std::fs::write(&file, "one\r\n").unwrap();
+    let mut known = three();
+    known.tasks[0].project = folder.path().into();
+    known.projects[0].path = folder.path().into();
+    let test = Test::new(known, cx);
+    test.run(Command::OpenFile, cx);
+    let asks = |request: &Request| matches!(request, Request::Files { .. });
+    test.answer(asks, Response::Files(vec!["a.txt".into(), "b.txt".into()]), cx);
+    test.type_text("a.t", cx);
+    test.press("enter", cx);
+    test.type_text("new ", cx);
+    test.run(Command::SaveFile, cx);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "new one\r\n");
+
+    // It also saves by itself, and when it is closed.
+    test.type_text("x", cx);
+    cx.executor().advance_clock(std::time::Duration::from_secs(2));
+    cx.run_until_parked();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "new xone\r\n");
+    std::fs::write(&file, "by the agent").unwrap();
+    test.type_text("y", cx);
+    test.run(Command::SaveFile, cx);
+    test.run(Command::CloseSide, cx);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "by the agent");
+}
+
+#[gpui_kit::test]
+fn a_task_with_unfinished_work_is_closed_only_as_chosen(cx: &mut TestAppContext) {
+    let mut known = three();
+    known.tasks[0].worktree = Some(Worktree {
+        path: "/trees/x".into(),
+        branch: "mustercode/x".into(),
+        base: "main".into(),
+        start: "0".into(),
+    });
+    let test = Test::new(known, cx);
+    let unfinished = Response::Unfinished(Unfinished { files: 2, commits: 0 });
+    let closing = |test: &Test| {
+        test.asked().into_iter().find(|request| matches!(request, Request::CloseTask { .. }))
+    };
+    for (steps, leftover) in [(0, None), (1, Some(Leftover::Keep)), (2, Some(Leftover::Discard))] {
+        test.run(Command::CloseTask, cx);
+        let asks = |request: &Request| *request == Request::Unfinished { task: 1 };
+        test.answer(asks, unfinished.clone(), cx);
+        for _ in 0..steps {
+            test.press("down", cx);
+        }
+        test.press("enter", cx);
+        let expected = leftover.map(|leftover| Request::CloseTask { task: 1, leftover });
+        assert_eq!(closing(&test), expected);
+    }
 }

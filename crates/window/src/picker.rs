@@ -58,7 +58,7 @@ impl Choice {
 }
 
 pub struct Picker {
-    title: SharedString,
+    pub title: SharedString,
     hint: SharedString,
     pub choices: Vec<Choice>,
     /// Without it, the list keeps the choices whose label matches.
@@ -107,6 +107,7 @@ impl Picker {
 
 impl Workspace {
     pub fn open_picker(&mut self, picker: Picker, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember_side(window, cx);
         picker.focus(window, cx);
         self.picker = Some(picker);
         self.update_picker(window, cx);

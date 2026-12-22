@@ -79,7 +79,8 @@ impl OverviewExt for Overview {
             let agent = self.sessions_of(task.id).find(|session| is_agent(session));
             agent.or_else(|| self.sessions_of(task.id).next()).map(session_title)
         };
-        task.name.as_deref().map(clean).or_else(first).unwrap_or_default()
+        let branch = || task.worktree.as_ref().map(|tree| clean(&tree.branch));
+        task.name.as_deref().map(clean).or_else(first).or_else(branch).unwrap_or_default()
     }
 
     fn task_state(&self, task: TaskId) -> State {

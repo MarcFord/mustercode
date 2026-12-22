@@ -18,16 +18,18 @@ use gpui_kit::{
     *,
 };
 use mustercode_protocol::{
-    Agent, Event, Kind, Overview, Project, Request, Response, ServerMessage, SessionId,
-    SessionInfo, SessionSpec, State, TaskId, TerminalSize,
+    Against, Agent, Event, Kind, Leftover, Overview, Project, Request, Response, ServerMessage,
+    SessionId, SessionInfo, SessionSpec, State, TaskId, TaskInfo, TerminalSize,
 };
 
 use crate::{
     commands::{COMMANDS, Command, Run, key_text},
+    editor::{EditorEvent, FileEditor},
     link::{FromDaemon, Link, Messages},
     model::{OverviewExt as _, is_agent, session_title, split_command, state_text},
     pane::{Pane, PaneEvent},
     picker::{Choice, Picker},
+    review::{Review, ReviewEvent},
     sidebar::{self, Sidebar},
     theme::state_dot,
 };
@@ -37,12 +39,23 @@ const FIRST_SIZE: TerminalSize = TerminalSize { cols: 100, rows: 30 };
 const MOST_SPLITS: usize = 4;
 const LISTED: usize = 100;
 
+/// What is shown next to a task's sessions.
+#[derive(Clone, Debug, Default, PartialEq)]
+enum Side {
+    #[default]
+    Closed,
+    Review,
+    /// A file, and the line to begin at.
+    File(String, usize),
+}
+
 /// Which of a task's sessions are shown, next to each other.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Layout {
     shown: Vec<SessionId>,
     /// The one that the user is in.
     current: usize,
+    side: Side,
 }
 
 impl Layout {
@@ -57,7 +70,8 @@ impl Layout {
         } else if let Some(current) = self.shown.get_mut(self.current) {
             *current = id;
         } else {
-            *self = Self { shown: vec![id], current: 0 };
+            self.shown = vec![id];
+            self.current = 0;
         }
     }
 
@@ -93,6 +107,11 @@ pub struct Workspace {
     layouts: HashMap<TaskId, Layout>,
     panes: Vec<Entity<Pane>>,
     pane_events: Vec<Subscription>,
+    review: Option<Entity<Review>>,
+    editor: Option<(TaskId, Entity<FileEditor>)>,
+    side_events: Option<Subscription>,
+    /// The user was in the review or the file, not in a session.
+    in_side: bool,
     /// Go there once the daemon lists it. The flag asks for a split.
     awaited: Option<(SessionId, bool)>,
     /// What the daemon knows that the user is looking at.
@@ -128,12 +147,19 @@ impl Workspace {
             layouts: HashMap::new(),
             panes: vec![],
             pane_events: vec![],
+            review: None,
+            editor: None,
+            side_events: None,
+            in_side: false,
             awaited: None,
             looking: None,
             problem: None,
             lost: false,
             _activation: cx.observe_window_activation(window, |this, window, cx| {
                 this.tell_looking(window, cx);
+                if window.is_window_active() {
+                    this.look_again(window, cx);
+                }
                 cx.notify();
             }),
         };
@@ -157,6 +183,7 @@ impl Workspace {
         self.looking = None;
         self.panes.clear();
         self.pane_events.clear();
+        self.review = None;
         self.problem = None;
         self.link.send(Request::Watch);
         self.ask_agents(cx);
@@ -231,6 +258,12 @@ impl Workspace {
         // What was next to the current task, in case that is gone now.
         let old = self.overview.ordered_tasks();
         let at = old.iter().position(|task| Some(task.id) == self.task).unwrap_or(0);
+        let progress = |overview: &Overview, task: TaskId| -> Vec<_> {
+            overview.sessions_of(task).map(|session| (session.state, session.turns)).collect()
+        };
+        let worked = self
+            .task
+            .is_some_and(|task| progress(&self.overview, task) != progress(&overview, task));
         self.overview = Rc::new(overview);
         if self.task.is_none_or(|task| self.overview.task(task).is_none()) {
             let tasks = self.overview.ordered_tasks();
@@ -246,6 +279,19 @@ impl Workspace {
             if split { layout.split(id) } else { layout.go_to(id) }
         }
         self.sync(window, cx);
+        if worked {
+            self.look_again(window, cx);
+        }
+    }
+
+    /// The files can be different now.
+    fn look_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(review) = &self.review {
+            review.update(cx, |review, cx| review.refresh(cx));
+        }
+        if let Some((_, editor)) = &self.editor {
+            editor.update(cx, |editor, cx| editor.look_again(window, cx));
+        }
     }
 
     /// Makes the panes, the sidebar and the daemon agree with what should be
@@ -303,10 +349,96 @@ impl Workspace {
                 pane.update(cx, |pane, cx| pane.set_info(info, cx));
             }
         }
+        self.sync_side(window, cx);
         let shown = sidebar::Shown { overview, task: self.task, inbox: self.inbox };
         self.sidebar.update(cx, |sidebar, cx| sidebar.show(shown, cx));
         self.tell_looking(window, cx);
         cx.notify();
+    }
+
+    fn sync_side(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let task = self.task.filter(|_| !self.inbox).and_then(|id| self.overview.task(id)).cloned();
+        let layout = task.as_ref().and_then(|task| self.layouts.get(&task.id));
+        let side = layout.map_or(Side::Closed, |layout| layout.side.clone());
+        match (side, task) {
+            (Side::Review, Some(task)) => {
+                self.editor = None;
+                match self.review.as_ref().filter(|review| review.read(cx).task() == task.id) {
+                    Some(review) => review.update(cx, |review, cx| review.set_task(&task, cx)),
+                    None => {
+                        let review = cx.new(|cx| Review::new(task, self.link.clone(), window, cx));
+                        self.side_events = Some(cx.subscribe_in(&review, window, Self::on_review));
+                        self.review = Some(review);
+                    }
+                }
+            }
+            (Side::File(name, line), Some(task)) => {
+                self.review = None;
+                let open = self.editor.as_ref();
+                if open.is_some_and(|(id, open)| *id == task.id && open.read(cx).name == name) {
+                    return;
+                }
+                match FileEditor::open(task.folder(), name.clone(), line, window, cx) {
+                    Ok(editor) => {
+                        self.side_events =
+                            Some(cx.subscribe(&editor, |_, _, _: &EditorEvent, cx| cx.notify()));
+                        self.editor = Some((task.id, editor));
+                    }
+                    Err(problem) => {
+                        self.report(format!("Could not open {name}: {problem}"), cx);
+                        self.editor = None;
+                        self.set_side(Side::Closed);
+                    }
+                }
+            }
+            _ => {
+                self.review = None;
+                self.editor = None;
+                self.in_side = false;
+            }
+        }
+    }
+
+    fn set_side(&mut self, side: Side) {
+        if let Some(task) = self.task {
+            self.layouts.entry(task).or_default().side = side;
+        }
+    }
+
+    fn on_review(
+        &mut self,
+        _: &Entity<Review>,
+        event: &ReviewEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            ReviewEvent::Open(name, line) => {
+                self.open_side(Side::File(name.clone(), *line), window, cx)
+            }
+            ReviewEvent::Say(text) => self.report(text.clone(), cx),
+            ReviewEvent::Send => self.send_comments(window, cx),
+        }
+    }
+
+    fn open_side(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
+        self.inbox = false;
+        self.set_side(side);
+        self.in_side = true;
+        self.sync(window, cx);
+        self.focus_content(window, cx);
+    }
+
+    fn side_has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.review.as_ref().is_some_and(|review| review.read(cx).has_focus(window, cx))
+            || self.editor.as_ref().is_some_and(|(_, open)| open.read(cx).has_focus(window, cx))
+    }
+
+    /// Call this before something else gets the focus for a moment.
+    pub fn remember_side(&mut self, window: &Window, cx: &App) {
+        if self.picker.is_none() {
+            self.in_side = self.side_has_focus(window, cx);
+        }
     }
 
     /// The daemon does not notify about what the user has in front of them.
@@ -330,7 +462,12 @@ impl Workspace {
     }
 
     pub fn focus_content(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(pane) = self.current_pane(cx) {
+        let in_side = self.in_side || self.panes.is_empty();
+        if let Some(review) = self.review.as_ref().filter(|_| in_side) {
+            review.update(cx, |review, cx| review.focus(window, cx));
+        } else if let Some((_, editor)) = self.editor.as_ref().filter(|_| in_side) {
+            editor.update(cx, |editor, cx| editor.focus(window, cx));
+        } else if let Some(pane) = self.current_pane(cx) {
             pane.update(cx, |pane, cx| pane.focus(window, cx));
         } else if self.inbox {
             self.inbox_focus.focus(window, cx);
@@ -358,6 +495,7 @@ impl Workspace {
     pub fn go_to(&mut self, task: TaskId, window: &mut Window, cx: &mut Context<Self>) {
         self.task = Some(task);
         self.inbox = false;
+        self.in_side = false;
         self.sync(window, cx);
         self.focus_content(window, cx);
     }
@@ -423,21 +561,25 @@ impl Workspace {
         agent: &Agent,
         cwd: PathBuf,
         task: Option<TaskId>,
+        worktree: bool,
         split: bool,
         cx: &mut Context<Self>,
     ) {
         let spec =
             SessionSpec { kind: agent.kind, command: agent.command.clone(), cwd, name: None, task };
         let this = cx.weak_entity();
-        self.link.ask(Request::Start { spec, size: FIRST_SIZE }, move |answer, window, cx| {
-            let Response::Started { session } = answer else { return };
-            let _ = this.update(cx, |this, cx| {
-                this.awaited = Some((session, split));
-                // It may be in the list already.
-                let overview = Overview::clone(&this.overview);
-                this.set_overview(overview, window, cx);
-            });
-        });
+        self.link.ask(
+            Request::Start { spec, size: FIRST_SIZE, worktree },
+            move |answer, window, cx| {
+                let Response::Started { session } = answer else { return };
+                let _ = this.update(cx, |this, cx| {
+                    this.awaited = Some((session, split));
+                    // It may be in the list already.
+                    let overview = Overview::clone(&this.overview);
+                    this.set_overview(overview, window, cx);
+                });
+            },
+        );
     }
 
     /// The project of the current task, or the first one.
@@ -477,22 +619,47 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pick_agent_for(project, true, window, cx);
+    }
+
+    /// `own` gives an agent a worktree. Terminals and commands never get one,
+    /// because the user expects them to be where the project is.
+    fn pick_agent_for(
+        &mut self,
+        project: Option<PathBuf>,
+        own: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(project) = project.or_else(|| self.project()) else {
             return self.pick_folder(window, cx);
         };
         self.ask_agents(cx);
         let name = Project { path: project.clone() }.name();
-        let picker = Picker::new(
-            format!("New task in {name}"),
-            "Choose an agent, or type a command to run",
-            window,
-            cx,
-        );
+        let in_git = project.join(".git").exists();
+        let title = match own && in_git {
+            true => format!("New task in {name}. An agent gets a branch and folder of its own"),
+            false => format!("New task in {name}, in the project's own folder"),
+        };
+        let picker = Picker::new(title, "Choose an agent, or type a command to run", window, cx);
         let picker = picker.find(move |query, this, _, _| {
             let path = project.clone();
             let mut choices = this.agent_choices(query, move |agent, this, _, cx| {
-                this.start(agent, path.clone(), None, false, cx);
+                let known = this.agents.iter().any(|known| {
+                    known.command.first() == agent.command.first() && known.kind == agent.kind
+                });
+                this.start(agent, path.clone(), None, own && known, false, cx);
             });
+            if query.is_empty() && in_git {
+                let path = project.clone();
+                let label = match own {
+                    true => "Work in the project's own folder instead…",
+                    false => "Work in a folder of its own instead…",
+                };
+                choices.push(Choice::new(label, move |this, window, cx| {
+                    this.pick_agent_for(Some(path.clone()), !own, window, cx);
+                }));
+            }
             if query.is_empty() && this.overview.projects.len() > 1 {
                 choices.push(Choice::new("In another project…", |this, window, cx| {
                     this.pick_project("New task in", window, cx, |this, path, window, cx| {
@@ -515,7 +682,7 @@ impl Workspace {
         let picker = picker.find(move |query, this, _, _| {
             let path = project.clone();
             this.agent_choices(query, move |agent, this, _, cx| {
-                this.start(agent, path.clone(), Some(task), false, cx);
+                this.start(agent, path.clone(), Some(task), false, false, cx);
             })
         });
         self.open_picker(picker, window, cx);
@@ -524,7 +691,7 @@ impl Workspace {
     fn new_terminal(&mut self, split: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.project() else { return self.pick_folder(window, cx) };
         let shell = Agent { name: String::new(), kind: Kind::Terminal, command: vec![] };
-        self.start(&shell, project, self.task, split, cx);
+        self.start(&shell, project, self.task, false, split, cx);
     }
 
     fn pick_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -646,12 +813,232 @@ impl Workspace {
     }
 
     fn close_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(task) = self.task.and_then(|task| self.overview.task(task)) else { return };
-        let count = self.overview.sessions_of(task.id).count();
-        let title = self.overview.task_title(task);
-        let request = Request::CloseTask { task: task.id };
-        let title = format!("Close “{title}”? This ends {count} program(s).");
-        self.confirm(title, "End everything in it and close it", request, window, cx);
+        let Some(task) = self.current_task() else { return };
+        let (id, count) = (task.id, self.overview.sessions_of(task.id).count());
+        let name = self.overview.task_title(task);
+        let ends = match count {
+            0 => String::new(),
+            1 => " This ends 1 program.".to_owned(),
+            _ => format!(" This ends {count} programs."),
+        };
+        let title = format!("Close “{name}”?{ends}");
+        if task.worktree.is_none() {
+            let request = Request::CloseTask { task: id, leftover: Leftover::Refuse };
+            return self.confirm(title, "End everything in it and close it", request, window, cx);
+        }
+        let this = cx.weak_entity();
+        self.link.ask(Request::Unfinished { task: id }, move |answer, window, cx| {
+            let Response::Unfinished(unfinished) = answer else { return };
+            let close = |label: String, leftover| {
+                Choice::new(label, move |this, _, _| {
+                    this.link.send(Request::CloseTask { task: id, leftover });
+                })
+            };
+            let mut choices = vec![Choice::new("Keep it", |_, _, _| {})];
+            if unfinished.is_empty() {
+                let label = "Close it. All its work is merged";
+                choices.push(close(label.into(), Leftover::Refuse));
+            } else {
+                let label = "Close it, but leave its folder and branch";
+                choices.push(close(label.into(), Leftover::Keep));
+                choices.push(close(format!("Lose {unfinished}"), Leftover::Discard));
+            }
+            let _ = this.update(cx, |this, cx| {
+                let picker = Picker::new(title, "Are you sure?", window, cx).choices(choices);
+                this.open_picker(picker, window, cx);
+            });
+        });
+    }
+
+    // Changes
+
+    fn current_task(&self) -> Option<&TaskInfo> {
+        self.overview.task(self.task?)
+    }
+
+    /// Goes to the review, or closes it from there.
+    fn toggle_review(&mut self, was_in_side: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.review.is_some() && was_in_side {
+            self.close_side(window, cx);
+        } else if self.task.is_some() {
+            self.open_side(Side::Review, window, cx);
+        }
+    }
+
+    fn close_side(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_side(Side::Closed);
+        self.in_side = false;
+        self.sync(window, cx);
+        self.focus_content(window, cx);
+    }
+
+    /// Lets the review do it, opening that first if needed.
+    fn in_review(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if self.task.is_none() {
+            return;
+        }
+        if self.review.is_none() {
+            self.open_side(Side::Review, window, cx);
+        }
+        if let Some(review) = self.review.clone() {
+            review.update(cx, |review, cx| review.run(command, window, cx));
+        }
+    }
+
+    fn send_comments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(task) = self.current_task() else { return };
+        let id = task.id;
+        if task.review.comments.is_empty() {
+            return self.report("There are no comments to send", cx);
+        }
+        let agents: Vec<_> = self.overview.sessions_of(id).filter(|s| is_agent(s)).collect();
+        let current = self.current().filter(|id| agents.iter().any(|agent| agent.id == *id));
+        match (agents.as_slice(), current) {
+            ([], _) => self.report("Add an agent to this task first", cx),
+            ([only], _) => {
+                self.link.send(Request::SendComments { task: id, session: only.id });
+            }
+            (_, Some(session)) => {
+                self.link.send(Request::SendComments { task: id, session });
+            }
+            (several, None) => {
+                let choice = |agent: &&SessionInfo| {
+                    let session = agent.id;
+                    Choice::new(session_title(agent), move |this, _, _| {
+                        this.link.send(Request::SendComments { task: id, session });
+                    })
+                    .detail(Some(state_text(agent.state)))
+                };
+                let choices = several.iter().map(choice).collect();
+                let picker = Picker::new("Send the comments to", "Choose an agent", window, cx);
+                self.open_picker(picker.choices(choices), window, cx);
+            }
+        }
+    }
+
+    /// Opens a list that is filled when the daemon has answered.
+    fn pick_from(
+        &mut self,
+        picker: Picker,
+        request: Request,
+        choices: impl FnOnce(Response) -> Vec<Choice> + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.weak_entity();
+        let title = picker.title.clone();
+        self.open_picker(picker, window, cx);
+        self.link.ask(request, move |answer, window, cx| {
+            let _ = this.update(cx, |this, cx| {
+                if let Some(picker) = this.picker.as_mut().filter(|picker| picker.title == title) {
+                    picker.choices = choices(answer);
+                    this.update_picker(window, cx);
+                    cx.notify();
+                }
+            });
+        });
+    }
+
+    fn pick_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(task) = self.task else { return };
+        let picker = Picker::new("Earlier commits", "Search in their messages", window, cx);
+        let request = Request::Log { task, limit: LISTED * 2 };
+        let choices = |answer| {
+            let Response::Log(commits) = answer else { return vec![] };
+            let choice = |commit: mustercode_protocol::Commit| {
+                let detail = format!("{} · {}", commit.author, commit.id.get(..8).unwrap_or(""));
+                Choice::new(commit.subject, move |this, window, cx| {
+                    this.open_side(Side::Review, window, cx);
+                    if let Some(review) = &this.review {
+                        let against = Against::Commit(commit.id.clone());
+                        review.update(cx, |review, cx| review.set_against(against, cx));
+                    }
+                })
+                .detail(Some(detail))
+            };
+            commits.into_iter().map(choice).collect()
+        };
+        self.pick_from(picker, request, choices, window, cx);
+    }
+
+    fn pick_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(task) = self.task else { return };
+        let picker = Picker::new("Open a file", "Type part of its path", window, cx);
+        self.open_picker(picker, window, cx);
+        let this = cx.weak_entity();
+        self.link.ask(Request::Files { task }, move |answer, window, cx| {
+            let Response::Files(files) = answer else { return };
+            let find = move |query: &str, _: &mut Self, _: &mut Window, _: &mut Context<Self>| {
+                let choice = |file: &String| {
+                    let name = file.clone();
+                    Choice::new(name.clone(), move |this: &mut Self, window, cx| {
+                        this.open_side(Side::File(name.clone(), 1), window, cx);
+                    })
+                };
+                matching(&files, query).map(choice).collect()
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.picker = this.picker.take().map(|picker| picker.find(find));
+                this.update_picker(window, cx);
+            });
+        });
+    }
+
+    fn pick_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(task) = self.current_task() else { return };
+        let id = task.id;
+        let switch = move |branch: String, create: bool| {
+            move |this: &mut Self, _: &mut Window, _: &mut Context<Self>| {
+                let branch = branch.clone();
+                this.link.send(Request::SwitchBranch { task: id, branch, create });
+            }
+        };
+        if let Some(tree) = &task.worktree {
+            let old = tree.branch.clone();
+            let picker = Picker::new("Rename this task's branch", "Type a name", window, cx);
+            let picker = picker.find(move |query, _, _, _| {
+                let name = query.trim().to_owned();
+                let choice = Choice::new(format!("Name it {name}"), switch(name.clone(), true));
+                if name.is_empty() { vec![] } else { vec![choice] }
+            });
+            picker.set_query(old, window, cx);
+            return self.open_picker(picker, window, cx);
+        }
+        let picker = Picker::new("Change the branch", "Choose one, or type a name", window, cx);
+        self.open_picker(picker, window, cx);
+        let this = cx.weak_entity();
+        self.link.ask(Request::Branches { task: id }, move |answer, window, cx| {
+            let Response::Branches(branches) = answer else { return };
+            let find = move |query: &str, _: &mut Self, _: &mut Window, _: &mut Context<Self>| {
+                let choice = |name: &String| Choice::new(name.clone(), switch(name.clone(), false));
+                let mut choices: Vec<_> = matching(&branches, query).map(choice).collect();
+                let name = query.trim().to_owned();
+                if !name.is_empty() && !branches.contains(&name) {
+                    let label = format!("Make a new branch {name}");
+                    choices.push(Choice::new(label, switch(name, true)));
+                }
+                choices
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.picker = this.picker.take().map(|picker| picker.find(find));
+                this.update_picker(window, cx);
+            });
+        });
+    }
+
+    fn land_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(task) = self.current_task() else { return };
+        let Some(tree) = &task.worktree else {
+            return self.report("This task has no branch of its own", cx);
+        };
+        let title = format!("Merge {} into {}?", tree.branch, tree.base);
+        let label = format!("Merge it into {}", tree.base);
+        let choices = vec![
+            Choice::new("Not now", |_, _, _| {}),
+            Choice::new(label, |this, window, cx| this.in_review(Command::LandTask, window, cx)),
+        ];
+        let picker = Picker::new(title, "Are you sure?", window, cx).choices(choices);
+        self.open_picker(picker, window, cx);
     }
 
     // Commands
@@ -733,6 +1120,8 @@ impl Workspace {
     }
 
     pub fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember_side(window, cx);
+        let in_side = self.in_side;
         self.close_picker(window, cx);
         if !self.lost && self.problem.take().is_some() {
             cx.notify();
@@ -785,7 +1174,9 @@ impl Workspace {
             Command::Split => self.pick_split(window, cx),
             Command::CloseSplit => {
                 if let (Some(task), Some(session)) = (self.task, session) {
-                    self.layouts.insert(task, Layout { shown: vec![session], current: 0 });
+                    let layout = self.layouts.entry(task).or_default();
+                    layout.shown = vec![session];
+                    layout.current = 0;
                     self.sync(window, cx);
                 }
             }
@@ -807,6 +1198,32 @@ impl Workspace {
                 }
                 _ => {}
             },
+            Command::Review => self.toggle_review(in_side, window, cx),
+            Command::OpenFile => self.pick_file(window, cx),
+            Command::SaveFile => {
+                if let Some((_, editor)) = &self.editor {
+                    editor.update(cx, |editor, cx| editor.save(cx));
+                }
+            }
+            Command::CloseSide => self.close_side(window, cx),
+            Command::History => self.pick_commit(window, cx),
+            Command::SwitchBranch => self.pick_branch(window, cx),
+            Command::SendComments => self.send_comments(window, cx),
+            Command::LandTask => self.land_task(window, cx),
+            Command::NextChange
+            | Command::PreviousChange
+            | Command::Accept
+            | Command::Reject
+            | Command::UndoReject
+            | Command::Comment
+            | Command::OpenChange
+            | Command::ShowAll
+            | Command::ShowNotStaged
+            | Command::ShowStaged
+            | Command::StageChange
+            | Command::Commit
+            | Command::UpdateTask
+            | Command::AbortMerge => self.in_review(command, window, cx),
             Command::Copy => {
                 if let Some(pane) = pane {
                     pane.update(cx, |pane, cx| pane.copy(cx));
@@ -876,6 +1293,18 @@ impl Workspace {
             })
         };
         let empty = self.overview.projects.is_empty();
+        if self.task.is_some() {
+            return v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_4()
+                .text_color(cx.theme().muted_foreground)
+                .child("Nothing is running in this task.")
+                .child(button("add-agent", "Add an agent", Command::AddAgent))
+                .child(button("review", "Review its changes", Command::Review))
+                .child(button("close-task", "Close it", Command::CloseTask));
+        }
         let text = if empty { "Open a project to begin." } else { "Start a task to begin." };
         v_flex()
             .size_full()
@@ -891,8 +1320,18 @@ impl Workspace {
         if self.inbox {
             return self.inbox_view(cx).into_any_element();
         }
+        let side = match (&self.review, &self.editor) {
+            (Some(review), _) => Some(AnyView::from(review.clone())),
+            (_, Some((_, editor))) => Some(AnyView::from(editor.clone())),
+            _ => None,
+        };
+        // Drawn again only when it changes.
+        let side = side.map(|side| side.cached(StyleRefinement::default().size_full()));
         if self.panes.is_empty() {
-            return self.welcome(cx).into_any_element();
+            return side.map_or_else(
+                || self.welcome(cx).into_any_element(),
+                |side| div().size_full().child(side).into_any_element(),
+            );
         }
         let current = self.current();
         let several = self.panes.len() > 1;
@@ -910,7 +1349,12 @@ impl Workspace {
                 })
                 .child(view)
         });
-        h_flex().size_full().gap_px().bg(line).children(panes).into_any_element()
+        let panes = h_flex().size_full().gap_px().bg(line).children(panes);
+        let Some(side) = side else { return panes.into_any_element() };
+        h_resizable("side")
+            .child(resizable_panel().child(panes))
+            .child(resizable_panel().child(side))
+            .into_any_element()
     }
 
     fn problem(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -976,6 +1420,16 @@ fn step_from(at: Option<usize>, step: isize, count: usize) -> Option<usize> {
     let count = isize::try_from(count).ok().filter(|count| *count > 0)?;
     let next = at.map_or(0, |at| (at as isize + step).rem_euclid(count));
     usize::try_from(next).ok()
+}
+
+/// Names that contain every word of the query, in any order.
+fn matching<'a>(names: &'a [String], query: &str) -> impl Iterator<Item = &'a String> {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    let fits = move |name: &&String| {
+        let name = name.to_lowercase();
+        words.iter().all(|word| name.contains(word))
+    };
+    names.iter().filter(fits).take(LISTED)
 }
 
 /// The folder that was typed, and the ones it could become.

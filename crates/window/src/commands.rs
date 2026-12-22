@@ -29,6 +29,28 @@ pub enum Command {
     WritePrompt,
     PromptHistory,
     StopTurn,
+    Review,
+    OpenFile,
+    SaveFile,
+    CloseSide,
+    NextChange,
+    PreviousChange,
+    Accept,
+    Reject,
+    UndoReject,
+    Comment,
+    SendComments,
+    OpenChange,
+    ShowAll,
+    ShowNotStaged,
+    ShowStaged,
+    StageChange,
+    Commit,
+    History,
+    SwitchBranch,
+    UpdateTask,
+    AbortMerge,
+    LandTask,
     Copy,
     Paste,
     Reconnect,
@@ -76,19 +98,66 @@ pub const COMMANDS: &[Entry] = &[
     (Command::WritePrompt, "Write a prompt", "cmd-e", "ctrl-shift-e"),
     (Command::PromptHistory, "Use an earlier prompt", "cmd-shift-h", "ctrl-shift-h"),
     (Command::StopTurn, "Stop what the agent is doing", "cmd-.", "ctrl-shift-k"),
+    (Command::Review, "Review this task's changes", "cmd-shift-l", "ctrl-shift-l"),
+    (Command::OpenFile, "Open a file of this task", "cmd-shift-o", "ctrl-shift-f"),
+    (Command::SaveFile, "Save the file now", "cmd-s", "ctrl-shift-s"),
+    (Command::CloseSide, "Close the review or file", "cmd-shift-w", "ctrl-shift-y"),
+    (Command::NextChange, "Review: next change", "", ""),
+    (Command::PreviousChange, "Review: previous change", "", ""),
+    (Command::Accept, "Review: accept this change, or not", "", ""),
+    (Command::Reject, "Review: reject this change", "", ""),
+    (Command::UndoReject, "Review: bring the last rejected change back", "", ""),
+    (Command::Comment, "Review: comment on this change", "", ""),
+    (Command::SendComments, "Review: send the comments to an agent", "", ""),
+    (Command::OpenChange, "Review: edit this file here", "", ""),
+    (Command::ShowAll, "Review: show all changes", "", ""),
+    (Command::ShowNotStaged, "Review: show what is not staged", "", ""),
+    (Command::ShowStaged, "Review: show what is staged", "", ""),
+    (Command::StageChange, "Review: stage this change, or take it back", "", ""),
+    (Command::Commit, "Commit", "cmd-shift-enter", "ctrl-shift-enter"),
+    (Command::History, "Show an earlier commit", "", ""),
+    (Command::SwitchBranch, "Change this task's branch", "", ""),
+    (Command::UpdateTask, "Update this task from its base branch", "", ""),
+    (Command::AbortMerge, "Undo a merge that is not finished", "", ""),
+    (Command::LandTask, "Merge this task into its base branch", "", ""),
     (Command::Copy, "Copy", "cmd-c", "ctrl-shift-c"),
     (Command::Paste, "Paste", "cmd-v", "ctrl-shift-v"),
     (Command::Reconnect, "Connect to the daemon again", "", ""),
     (Command::Quit, "Close the window. Agents keep running", "cmd-q", "ctrl-shift-q"),
 ];
 
-fn keys((_, _, mac, other): &Entry) -> Option<&'static str> {
-    Some(if cfg!(target_os = "macos") { *mac } else { *other }).filter(|keys| !keys.is_empty())
+/// Single keys that work while the changes have the focus, not a text.
+const REVIEW_KEYS: &[(Command, &str)] = &[
+    (Command::NextChange, "j"),
+    (Command::PreviousChange, "k"),
+    (Command::Accept, "a"),
+    (Command::Reject, "r"),
+    (Command::UndoReject, "u"),
+    (Command::Comment, "c"),
+    (Command::SendComments, "g"),
+    (Command::OpenChange, "e"),
+    (Command::ShowAll, "1"),
+    (Command::ShowNotStaged, "2"),
+    (Command::ShowStaged, "3"),
+    (Command::StageChange, "s"),
+    (Command::History, "h"),
+];
+
+fn keys((command, _, mac, other): &Entry) -> Option<&'static str> {
+    let keys = if cfg!(target_os = "macos") { *mac } else { *other };
+    let review = || REVIEW_KEYS.iter().find(|entry| entry.0 == *command).map(|entry| entry.1);
+    Some(keys).filter(|keys| !keys.is_empty()).or_else(review)
+}
+
+fn is_review_key(entry: &Entry) -> bool {
+    REVIEW_KEYS.iter().any(|(command, _)| *command == entry.0)
 }
 
 pub fn bind_keys(cx: &mut App) {
     let bind = |entry: &Entry| {
-        keys(entry).map(|keys| KeyBinding::new(keys, Run(entry.0), Some("Workspace")))
+        // Where a text has the focus, a letter is only a letter.
+        let place = if is_review_key(entry) { "Reading > Diff" } else { "Workspace" };
+        keys(entry).map(|keys| KeyBinding::new(keys, Run(entry.0), Some(place)))
     };
     cx.bind_keys(COMMANDS.iter().filter_map(bind));
     cx.bind_keys([
@@ -118,5 +187,9 @@ mod tests {
             keys.dedup();
             assert_eq!(keys.len(), all);
         }
+        let mut keys: Vec<_> = REVIEW_KEYS.iter().map(|entry| entry.1).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), REVIEW_KEYS.len());
     }
 }

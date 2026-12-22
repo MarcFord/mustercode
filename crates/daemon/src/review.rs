@@ -62,6 +62,10 @@ impl Daemon {
         self.in_task(&self.task(id)?, |git| git.branches())
     }
 
+    pub fn files(&self, id: TaskId) -> Result<Vec<String>> {
+        self.in_task(&self.task(id)?, |git| git.files())
+    }
+
     /// A task with a worktree keeps to one branch, so there this renames it.
     pub fn switch_branch(&self, id: TaskId, branch: &str, create: bool) -> Result<()> {
         let task = self.task(id)?;
