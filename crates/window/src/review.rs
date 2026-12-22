@@ -62,6 +62,8 @@ pub struct Review {
     message: Entity<TextareaState>,
     /// The changes know their width only after they have been drawn once.
     draw_again: bool,
+    /// Which comments still have their line in what is shown.
+    placed: Vec<bool>,
     diff: Entity<DiffState>,
     _events: Vec<Subscription>,
 }
@@ -102,6 +104,7 @@ impl Review {
             writing: None,
             message,
             draw_again: false,
+            placed: vec![],
             diff,
             _events: events,
         };
@@ -117,6 +120,7 @@ impl Review {
         if self.task != *task {
             self.task = task.clone();
             self.accepted = task.review.accepted.iter().copied().collect();
+            self.place_comments(cx);
             cx.notify();
         }
     }
@@ -173,6 +177,7 @@ impl Review {
         self.changes = Some(changes);
         self.draw_again = true;
         self.diff.update(cx, |diff, cx| diff.set_files(files, cx));
+        self.place_comments(cx);
         if !had_conflicts {
             self.go_to_conflict(cx);
         }
@@ -407,7 +412,7 @@ impl Review {
             path: position.path().to_string(),
             line: position.line() as u32,
             old: position.side() == DiffSide::Original,
-            quote: quote.unwrap_or_default().chars().take(200).collect(),
+            quote: quote.as_deref().map(quote_of).unwrap_or_default(),
             text: String::new(),
         };
         let text = cx.new(|cx| {
@@ -424,20 +429,48 @@ impl Review {
         cx.notify();
     }
 
+    /// Finds the lines again. An agent that adds a line above moves the rest,
+    /// and a comment must not end up next to another line.
+    fn place_comments(&mut self, cx: &App) {
+        let comments = &self.task.review.comments;
+        self.placed = vec![false; comments.len()];
+        for file in self.diff.read(cx).files() {
+            let mut here: Vec<_> =
+                (0..comments.len()).filter(|at| comments[*at].path == *file.path()).collect();
+            if here.is_empty() {
+                continue;
+            }
+            for (line, text) in file.source_lines() {
+                here.retain(|at| {
+                    let found = line == position(&comments[*at]);
+                    self.placed[*at] |= found && quote_of(&text) == comments[*at].quote;
+                    !found
+                });
+            }
+        }
+    }
+
     fn save_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(NewComment { mut comment, text, .. }) = self.writing.take() else { return };
         comment.text = text.read(cx).value().trim().to_owned();
         if !comment.text.is_empty() {
             self.task.review.comments.push(comment);
+            self.place_comments(cx);
             self.save_review();
         }
         self.focus(window, cx);
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub fn placed(&self) -> &[bool] {
+        &self.placed
+    }
+
     fn remove_comment(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.task.review.comments.len() {
             self.task.review.comments.remove(index);
+            self.place_comments(cx);
             self.save_review();
             cx.notify();
         }
@@ -524,6 +557,9 @@ impl Review {
             Command::UndoReject => self.undo_reject(cx),
             Command::StageChange => self.stage(cx),
             Command::Comment => self.comment_on_part(window, cx),
+            Command::RemoveComment => {
+                self.remove_comment(self.task.review.comments.len().wrapping_sub(1), cx);
+            }
             Command::SendComments => cx.emit(ReviewEvent::Send),
             Command::Commit => self.commit(window, cx),
             Command::OpenChange => self.open(cx),
@@ -658,12 +694,9 @@ impl Review {
             self.part()
                 .map(|part| DiffDecoration::new(self.range_of(part, cx)).with_background(current)),
         );
-        let position = |comment: &Comment| {
-            let side = if comment.old { DiffSide::Original } else { DiffSide::Modified };
-            DiffLinePosition::new(comment.path.clone(), side, comment.line as usize)
-        };
         let comments = self.task.review.comments.iter().enumerate();
         let mut notes: Vec<_> = comments
+            .filter(|(index, _)| self.placed.get(*index).is_some_and(|placed| *placed))
             .map(|(index, comment)| DiffAnnotation::line(("comment", index), position(comment)))
             .collect();
         notes.extend(
@@ -738,18 +771,8 @@ impl Review {
             let Some(comment) = self.task.review.comments.get(index) else {
                 return div().into_any_element();
             };
-            let remove = Button::new(("remove", index)).label("Remove").xsmall().ghost();
-            let remove =
-                remove.on_click(cx.listener(move |this, _, _, cx| this.remove_comment(index, cx)));
-            return frame
-                .child(
-                    h_flex()
-                        .items_start()
-                        .gap_2()
-                        .child(div().flex_1().min_w_0().child(comment.text.clone()))
-                        .child(remove),
-                )
-                .into_any_element();
+            let text = comment.text.clone();
+            return frame.child(self.comment_row(index, text, cx)).into_any_element();
         }
         let Some(new) = &self.writing else { return div().into_any_element() };
         let save = Button::new("save-comment").label("Add comment").small().primary();
@@ -818,6 +841,46 @@ impl Review {
         )
     }
 
+    fn comment_row(&self, index: usize, text: String, cx: &mut Context<Self>) -> Div {
+        let remove = Button::new(("remove", index)).label("Remove").xsmall().ghost();
+        h_flex().items_start().gap_2().child(div().flex_1().min_w_0().child(text)).child(
+            remove.on_click(cx.listener(move |this, _, _, cx| this.remove_comment(index, cx))),
+        )
+    }
+
+    /// Comments whose line has changed or is not shown. They are still sent.
+    fn loose_comments(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        self.changes.as_ref()?;
+        let comments = self.task.review.comments.iter().enumerate();
+        let loose = comments.filter(|(index, _)| self.placed.get(*index) != Some(&true));
+        let rows: Vec<_> = loose
+            .map(|(index, comment)| {
+                let text = format!("{}:{}  {}", comment.path, comment.line, comment.text);
+                self.comment_row(index, text, cx)
+            })
+            .collect();
+        (!rows.is_empty()).then(|| {
+            v_flex()
+                .id("loose-comments")
+                .flex_none()
+                .max_h(px(160.))
+                .overflow_y_scroll()
+                .px_3()
+                .py_2()
+                .gap_1()
+                .text_sm()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Comments on lines that have changed or are not shown"),
+                )
+                .children(rows)
+        })
+    }
+
     fn bottom(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let changes = self.changes.as_ref()?;
         let comments = self.task.review.comments.len();
@@ -880,6 +943,7 @@ impl Render for Review {
             .children(self.merge_bar(cx))
             .child(div().flex_1().min_h_0().child(self.view(cx)))
             .children(self.part_bar(cx))
+            .children(self.loose_comments(cx))
             .children(self.bottom(cx))
     }
 }
@@ -890,6 +954,16 @@ fn side(line: Line) -> DiffSide {
 
 fn same_lines(one: &DiffFile, other: &DiffFile) -> bool {
     one.source_lines().eq(other.source_lines())
+}
+
+fn position(comment: &Comment) -> DiffLinePosition {
+    let side = if comment.old { DiffSide::Original } else { DiffSide::Modified };
+    DiffLinePosition::new(comment.path.clone(), side, comment.line as usize)
+}
+
+/// Enough of a line to know it again.
+fn quote_of(line: &str) -> String {
+    line.chars().take(200).collect()
 }
 
 fn dispatch(command: Command, window: &mut Window, cx: &mut App) {

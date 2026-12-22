@@ -556,3 +556,25 @@ fn conflicts_are_resolved_with_the_keyboard(cx: &mut TestAppContext) {
     let commit = Request::Commit { task: 1, message: "Merge into mine".into(), all: true };
     assert!(test.asked().contains(&commit));
 }
+
+#[gpui_kit::test]
+fn a_comment_stays_with_its_line(cx: &mut TestAppContext) {
+    let comment = |line, quote: &str| Comment {
+        path: "a.rs".into(),
+        line,
+        old: false,
+        quote: quote.into(),
+        text: "why?".into(),
+    };
+    let mut known = three();
+    known.tasks[0].review.comments = vec![comment(21, "added"), comment(1, "was here")];
+    let test = Test::new(known, cx);
+    test.review(cx);
+    let placed = |cx: &mut TestAppContext| {
+        let review = test.workspace.read_with(cx, |this, _| this.review.clone()).unwrap();
+        review.read_with(cx, |review, _| review.placed().to_vec())
+    };
+    assert_eq!(placed(cx), [true, false]);
+    test.press("x", cx);
+    assert_eq!(test.review_sent().unwrap().comments, [comment(21, "added")]);
+}

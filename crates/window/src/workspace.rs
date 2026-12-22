@@ -107,7 +107,7 @@ pub struct Workspace {
     layouts: HashMap<TaskId, Layout>,
     panes: Vec<Entity<Pane>>,
     pane_events: Vec<Subscription>,
-    review: Option<Entity<Review>>,
+    pub review: Option<Entity<Review>>,
     editor: Option<(TaskId, Entity<FileEditor>)>,
     side_events: Option<Subscription>,
     /// The user was in the review or the file, not in a session.
@@ -1221,6 +1221,7 @@ impl Workspace {
             | Command::Reject
             | Command::UndoReject
             | Command::Comment
+            | Command::RemoveComment
             | Command::OpenChange
             | Command::ShowAll
             | Command::ShowNotStaged
