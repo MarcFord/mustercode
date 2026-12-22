@@ -1,8 +1,8 @@
 # Mustercode: design
 
 Status: base, licence and name approved 2026-12-21. Stage 0 passed the same day;
-see `spikes/stage0/README.md` for results and lessons. Stage 1 is built and tested
-on Linux; see `docs/platforms.md` for macOS and Windows.
+see `spikes/stage0/README.md` for results and lessons. Stage 1 is done; its
+tests pass on Linux, macOS and Windows. See `docs/platforms.md` for what is left.
 
 Items marked **Proposed** are not yet approved by the project owner. Everything
 else comes from the owner's answers or was checked in source on the date above.

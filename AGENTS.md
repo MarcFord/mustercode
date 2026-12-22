@@ -8,9 +8,8 @@ decisions and marks which are still proposed.
 
 Stage 0 is done. `spikes/stage0` is a throwaway prototype, not the product: read
 its README for lessons, but do not build on its code.
-Stage 1, the daemon and command line tool, is built in `crates`. macOS and
-Windows are unproven until CI has run there: see `docs/platforms.md`.
-Do not start stage 2 until the owner approves it.
+Stage 1, the daemon and command line tool, is done and in `crates`. Stage 2,
+the window, is being built. `docs/platforms.md` lists what each system lacks.
 
 ## Commands
 
