@@ -11,7 +11,7 @@ window exist. There is no editor yet. See [docs/design.md](docs/design.md) for t
 ## Try it
 
 You need [rustup](https://rustup.rs); it installs the right Rust version. On
-Debian and Ubuntu, building the window also needs `libxcb1-dev`,
+Debian and Ubuntu, building the window also needs `libfontconfig1-dev`, `libxcb1-dev`,
 `libxkbcommon-dev` and `libxkbcommon-x11-dev`.
 
 ```sh
