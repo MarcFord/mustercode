@@ -1,0 +1,30 @@
+[package]
+name = "mustercode-window"
+description = "The Mustercode window"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Lets a script use the window and take pictures of it. Debug builds only.
+driver = ["gpui-kit/driver"]
+
+[dependencies]
+anyhow.workspace = true
+async-channel = "2"
+gpui-kit.workspace = true
+mustercode-protocol.workspace = true
+serde.workspace = true
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Already part of the window library.
+notify = { version = "9", default-features = false }
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }

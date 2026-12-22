@@ -61,8 +61,9 @@ impl Tracker {
     pub fn observe(&mut self, reading: Reading, now: Instant) -> Option<Instant> {
         let shown = match reading {
             Reading::State(state) => state,
+            Reading::IdleTitle if !self.reporting => State::Idle,
             Reading::Unknown if !self.reporting => State::Unknown,
-            Reading::Unknown | Reading::Unchanged => {
+            Reading::IdleTitle | Reading::Unknown | Reading::Unchanged => {
                 self.candidate = None;
                 return None;
             }
@@ -122,6 +123,20 @@ mod tests {
         tracker.observe(Reading::Unknown, start);
         tracker.observe(Reading::Unknown, start + SETTLE);
         assert_eq!((tracker.state, tracker.turns), (State::Unknown, 0));
+    }
+
+    #[test]
+    fn a_title_does_not_hide_a_question() {
+        let (mut tracker, start) = (Tracker::default(), Instant::now());
+        tracker.report(State::NeedsYou);
+        tracker.observe(Reading::IdleTitle, start);
+        tracker.observe(Reading::IdleTitle, start + SETTLE_REPORTING * 2);
+        assert_eq!(tracker.state, State::NeedsYou);
+        // Without reports, the title is all there is.
+        let mut tracker = Tracker::default();
+        tracker.observe(Reading::IdleTitle, start);
+        tracker.observe(Reading::IdleTitle, start + SETTLE);
+        assert_eq!(tracker.state, State::Idle);
     }
 
     #[test]

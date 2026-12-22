@@ -15,7 +15,7 @@ use std::{
 
 use anyhow::{Context as _, Result, bail};
 use mustercode_protocol::{
-    Ask, Content, DIR_VARIABLE, Frame, Kind, Overview, PastPrompt, Paths, Project, Report,
+    Agent, Ask, Content, DIR_VARIABLE, Frame, Kind, Overview, PastPrompt, Paths, Project, Report,
     SESSION_VARIABLE, SessionId, SessionInfo, SessionSpec, State, TaskId, TaskInfo, TerminalSize,
 };
 
@@ -317,11 +317,13 @@ impl Daemon {
             let mut sessions = lock(&self.sessions);
             let Sessions { all, tasks, .. } = &mut *sessions;
             for (id, session) in all {
-                if session.state() != State::NeedsYou {
-                    session.asks.clear();
-                }
                 if session.state() == session.announced {
                     continue;
+                }
+                // Not before: an ACP agent's question is known just before the
+                // state says that there is one.
+                if session.announced == State::NeedsYou {
+                    session.asks.clear();
                 }
                 let looking = self.clients.are_looking_at(*id);
                 if !looking && let Some(task) = tasks.get(&session.task) {
@@ -716,6 +718,10 @@ impl Daemon {
             crate::log(format_args!("could not add to the prompt history"));
         }
         Ok(())
+    }
+
+    pub fn agents(&self) -> Vec<Agent> {
+        agents::installed(self.environment.get())
     }
 
     pub fn prompts(&self, project: Option<&Path>, contains: &str, limit: usize) -> Vec<PastPrompt> {

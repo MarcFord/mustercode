@@ -1,0 +1,322 @@
+//! The window as a user has it, with the test in the daemon's place.
+
+// The window library has a "test" of its own.
+use core::prelude::v1::test;
+use std::{rc::Rc, sync::mpsc};
+
+use gpui_kit::{test::TestWindowExt as _, *};
+use mustercode_protocol::{
+    Agent, Ask, Call, Content, Event, Frame, Item, Kind, Overview, PastPrompt, PermissionOption,
+    Request, Response, Run as Cells, ServerMessage, SessionId, SessionInfo, State, Style,
+    Transcript,
+};
+
+use crate::{
+    commands::{self, Command, Run},
+    link::{FromDaemon, Link},
+    model::tests::{overview, session},
+    settings::{Settings, ThemeChoice},
+    theme,
+    workspace::Workspace,
+};
+
+struct Test {
+    calls: mpsc::Receiver<Call>,
+    messages: async_channel::Sender<FromDaemon>,
+    workspace: Entity<Workspace>,
+    window: AnyWindowHandle,
+}
+
+impl Test {
+    fn new(overview: Overview, cx: &mut TestAppContext) -> Self {
+        let (link, calls, messages, received) = Link::unconnected();
+        let window = cx.update(|cx| {
+            gpui_kit::init(cx);
+            commands::bind_keys(cx);
+            let settings = Settings { theme: ThemeChoice::TokyoNight, ..Settings::default() };
+            settings.apply(cx);
+            let options = WindowOptions::default();
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                theme::follow(settings, window, cx);
+                cx.new(|cx| Workspace::new(link, received, None, window, cx))
+            })
+        });
+        cx.run_until_parked();
+        let (window, workspace) = cx.foreground_executor().block_test(window).unwrap();
+        let test = Self { calls, messages, workspace, window };
+        cx.update_window(window, |_, window, _| window.activate_window()).unwrap();
+        test.send(overview, cx);
+        test
+    }
+
+    fn message(&self, message: ServerMessage, cx: &mut TestAppContext) {
+        self.messages.try_send(FromDaemon::Message(message)).ok().unwrap();
+        cx.run_until_parked();
+        cx.update_window(self.window, |_, window, cx| window.render_frame(cx)).unwrap();
+        cx.run_until_parked();
+    }
+
+    fn send(&self, overview: Overview, cx: &mut TestAppContext) {
+        self.message(ServerMessage::Event(Event::Overview(overview)), cx);
+    }
+
+    fn content(&self, session: SessionId, content: Content, cx: &mut TestAppContext) {
+        self.message(ServerMessage::Event(Event::Content { session, content }), cx);
+    }
+
+    /// What the window has asked for since the last time.
+    fn asked(&self) -> Vec<Request> {
+        self.calls.try_iter().map(|call| call.request).collect()
+    }
+
+    /// Answers the last request that fits.
+    fn answer(&self, fits: impl Fn(&Request) -> bool, answer: Response, cx: &mut TestAppContext) {
+        let call = self.calls.try_iter().filter(|call| fits(&call.request)).last();
+        let id = call.expect("the window asked").id;
+        self.message(ServerMessage::Reply { id, result: Ok(answer) }, cx);
+    }
+
+    fn press(&self, keys: &str, cx: &mut TestAppContext) {
+        cx.update_window(self.window, |_, window, cx| window.press(keys, cx)).unwrap();
+        cx.run_until_parked();
+    }
+
+    fn type_text(&self, text: &str, cx: &mut TestAppContext) {
+        cx.update_window(self.window, |_, window, cx| window.input(text, cx)).unwrap();
+        cx.run_until_parked();
+    }
+
+    fn run(&self, command: Command, cx: &mut TestAppContext) {
+        cx.update_window(self.window, |_, window, cx| {
+            window.dispatch_action(Box::new(Run(command)), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn looking(&self) -> Vec<Option<SessionId>> {
+        let look = |request| match request {
+            Request::Look { session } => Some(session),
+            _ => None,
+        };
+        self.asked().into_iter().filter_map(look).collect()
+    }
+}
+
+fn three() -> Overview {
+    overview(vec![
+        session(1, 1, State::Idle),
+        session(2, 1, State::Working),
+        session(3, 2, State::Idle),
+    ])
+}
+
+fn acp(id: SessionId, state: State) -> SessionInfo {
+    SessionInfo { kind: Kind::Acp, ..session(id, 1, state) }
+}
+
+fn inputs(requests: Vec<Request>) -> String {
+    let data = |request| match request {
+        Request::Input { data, .. } => Some(data),
+        _ => None,
+    };
+    requests.into_iter().filter_map(data).collect()
+}
+
+#[gpui_kit::test]
+fn only_what_is_shown_is_attached(cx: &mut TestAppContext) {
+    let test = Test::new(three(), cx);
+    let asked = test.asked();
+    assert!(asked.contains(&Request::Attach { session: 1 }));
+    assert!(!asked.contains(&Request::Attach { session: 3 }));
+
+    test.run(Command::NextTask, cx);
+    let asked = test.asked();
+    assert!(asked.contains(&Request::Attach { session: 3 }));
+    assert!(asked.contains(&Request::Detach { session: 1 }));
+    assert!(asked.contains(&Request::Look { session: Some(3) }));
+
+    // The inbox covers the task, so nothing is looked at.
+    test.press(if cfg!(target_os = "macos") { "cmd-i" } else { "ctrl-shift-m" }, cx);
+    let asked = test.asked();
+    assert!(asked.contains(&Request::Look { session: None }));
+    assert!(asked.contains(&Request::Detach { session: 3 }));
+}
+
+#[gpui_kit::test]
+fn keys_reach_the_terminal(cx: &mut TestAppContext) {
+    let test = Test::new(three(), cx);
+    test.asked();
+    test.type_text("ls é", cx);
+    for keys in ["enter", "ctrl-c", "tab", "shift-tab", "up", "escape"] {
+        test.press(keys, cx);
+    }
+    assert_eq!(inputs(test.asked()), "ls é\r\x03\t\x1b[Z\x1b[A\x1b");
+}
+
+#[gpui_kit::test]
+fn pasted_text_cannot_end_the_paste(cx: &mut TestAppContext) {
+    let test = Test::new(three(), cx);
+    let frame = Frame { cols: 80, rows: 1, bracketed_paste: true, ..Frame::default() };
+    test.content(1, Content::Frame(frame), cx);
+    test.asked();
+    cx.write_to_clipboard(ClipboardItem::new_string("a\nb\x1b[201~\nrm".into()));
+    test.run(Command::Paste, cx);
+    assert_eq!(inputs(test.asked()), "\x1b[200~a\rb[201~\rrm\x1b[201~");
+}
+
+#[gpui_kit::test]
+fn the_next_agent_that_needs_you_is_one_key_away(cx: &mut TestAppContext) {
+    let test = Test::new(three(), cx);
+    test.send(
+        overview(vec![
+            session(1, 1, State::Idle),
+            session(2, 1, State::NeedsYou),
+            session(3, 2, State::NeedsYou),
+        ]),
+        cx,
+    );
+    test.asked();
+    test.run(Command::NextNeedsYou, cx);
+    assert_eq!(test.looking(), [Some(2)]);
+    test.run(Command::NextNeedsYou, cx);
+    assert_eq!(test.looking(), [Some(3)]);
+    test.run(Command::NextNeedsYou, cx);
+    assert_eq!(test.looking(), [Some(2)]);
+}
+
+#[gpui_kit::test]
+fn the_inbox_answers_only_what_it_shows(cx: &mut TestAppContext) {
+    let option = |id: &str| PermissionOption { id: id.into(), name: id.into() };
+    let ask = |request, title: &str| Ask {
+        title: title.into(),
+        request: Some(request),
+        options: vec![option("yes"), option("no")],
+    };
+    let mut waiting = acp(1, State::NeedsYou);
+    waiting.asks = vec![ask(7, "Run make"), ask(8, "Remove everything")];
+    let mut terminal = session(2, 1, State::NeedsYou);
+    terminal.asks = vec![Ask { title: "Bash: ls".into(), request: None, options: vec![] }];
+    let test = Test::new(overview(vec![waiting, terminal]), cx);
+    test.run(Command::Inbox, cx);
+    test.asked();
+    test.press("3", cx);
+    assert_eq!(test.asked(), []);
+    test.press("2", cx);
+    assert_eq!(test.asked(), [Request::Answer { session: 1, request: 7, option: "no".into() }]);
+    // A terminal's question is answered in the terminal.
+    test.press("down", cx);
+    test.press("1", cx);
+    assert_eq!(test.asked(), []);
+    test.press("enter", cx);
+    assert!(test.asked().contains(&Request::Look { session: Some(2) }));
+}
+
+#[gpui_kit::test]
+fn a_prompt_stays_until_the_daemon_takes_it(cx: &mut TestAppContext) {
+    let test = Test::new(overview(vec![acp(1, State::Idle)]), cx);
+    let items = vec![(0, Item::User("hi".into())), (1, Item::Agent("**hello**".into()))];
+    test.content(1, Content::Transcript(Transcript { len: 2, changes: items }), cx);
+    test.asked();
+    test.type_text("do it", cx);
+    let send = if cfg!(target_os = "macos") { "cmd-enter" } else { "ctrl-enter" };
+    test.press(send, cx);
+    let prompt = Request::Prompt { session: 1, text: "do it".into() };
+    let call = test.calls.try_iter().find(|call| call.request == prompt).unwrap();
+    let refused = ServerMessage::Reply { id: call.id, result: Err("it is busy".into()) };
+    test.message(refused, cx);
+    test.press(send, cx);
+    test.answer(|request| *request == prompt, Response::Done, cx);
+    test.press(send, cx);
+    assert!(!test.asked().contains(&prompt));
+}
+
+#[gpui_kit::test]
+fn earlier_prompts_come_back(cx: &mut TestAppContext) {
+    let test = Test::new(overview(vec![acp(1, State::Idle)]), cx);
+    let prompt = |text: &str| PastPrompt { time: 0, project: "/a".into(), text: text.into() };
+    test.press("alt-up", cx);
+    let earlier = Response::Prompts(vec![prompt("newest"), prompt("older")]);
+    test.answer(|request| matches!(request, Request::Prompts { .. }), earlier, cx);
+    test.press("alt-up", cx);
+    let send = if cfg!(target_os = "macos") { "cmd-enter" } else { "ctrl-enter" };
+    test.press(send, cx);
+    assert!(test.asked().contains(&Request::Prompt { session: 1, text: "older".into() }));
+}
+
+#[gpui_kit::test]
+fn a_new_task_starts_the_chosen_agent(cx: &mut TestAppContext) {
+    let test = Test::new(three(), cx);
+    let agent = |name: &str| Agent {
+        name: name.into(),
+        kind: Kind::Terminal,
+        command: vec![name.to_lowercase()],
+    };
+    let agents = Response::Agents(vec![agent("Claude"), agent("Codex")]);
+    test.answer(|request| *request == Request::Agents, agents, cx);
+    test.run(Command::NewTask, cx);
+    test.type_text("cod", cx);
+    test.press("enter", cx);
+    let started = test.asked().into_iter().find_map(|request| match request {
+        Request::Start { spec, .. } => Some(spec),
+        _ => None,
+    });
+    let spec = started.expect("it starts");
+    assert_eq!((spec.command, spec.task), (vec!["codex".to_owned()], None));
+    assert_eq!(spec.cwd, std::path::Path::new("/a"));
+}
+
+#[gpui_kit::test]
+fn closing_an_agent_asks_first(cx: &mut TestAppContext) {
+    let test = Test::new(three(), cx);
+    test.asked();
+    test.run(Command::CloseSession, cx);
+    // The first choice is to keep it.
+    test.press("enter", cx);
+    assert_eq!(test.asked(), []);
+    test.run(Command::CloseSession, cx);
+    test.press("down", cx);
+    test.press("enter", cx);
+    assert_eq!(test.asked(), [Request::Close { session: 1 }]);
+}
+
+#[gpui_kit::test]
+fn splits_show_sessions_next_to_each_other(cx: &mut TestAppContext) {
+    let test = Test::new(three(), cx);
+    test.asked();
+    test.run(Command::Split, cx);
+    test.press("enter", cx);
+    let asked = test.asked();
+    assert!(asked.contains(&Request::Attach { session: 2 }));
+    assert!(!asked.contains(&Request::Detach { session: 1 }));
+    test.run(Command::NextSplit, cx);
+    assert_eq!(test.looking(), [Some(1)]);
+    // It ends by itself.
+    test.send(overview(vec![session(2, 1, State::Working)]), cx);
+    assert_eq!(test.looking(), [Some(2)]);
+}
+
+#[gpui_kit::test]
+fn the_window_says_when_the_daemon_is_gone(cx: &mut TestAppContext) {
+    let test = Test::new(three(), cx);
+    test.messages.try_send(FromDaemon::Lost("The daemon has stopped".into())).ok().unwrap();
+    cx.run_until_parked();
+    cx.update_window(test.window, |_, window, cx| {
+        window.render_frame(cx);
+        window.find("reconnect");
+    })
+    .unwrap();
+}
+
+/// Every kind of thing a terminal can show is drawn without failing.
+#[gpui_kit::test]
+fn draws_a_terminal(cx: &mut TestAppContext) {
+    let test = Test::new(three(), cx);
+    let style = Style { bold: true, inverse: true, underline: true, ..Style::default() };
+    let run = |col, width, text: &str| Cells { col, width, text: text.into(), style };
+    let lines = vec![(0, vec![run(0, 2, "ab"), run(2, 2, "日"), run(4, 1, "e\u{301}")])];
+    let frame = Frame { cols: 80, rows: 2, lines, cursor: Some((5, 0)), ..Frame::default() };
+    test.content(1, Content::Frame(frame), cx);
+    let shown = cx.read(|cx| test.workspace.read(cx).overview.clone());
+    assert_eq!(shown, Rc::new(three()));
+}

@@ -321,6 +321,7 @@ fn handle(
                 daemon.seen(session)?;
             }
         }
+        Request::Agents => return Ok(Response::Agents(daemon.agents())),
         Request::SetDraft { session, text } => daemon.set_draft(session, text)?,
         Request::Draft { session } => return Ok(Response::Text(daemon.draft(session)?)),
         Request::Prompts { project, contains, limit } => {

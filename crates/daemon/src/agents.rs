@@ -2,8 +2,10 @@
 
 use std::path::Path;
 
-use mustercode_protocol::{Report, State};
+use mustercode_protocol::{Agent, Kind, Report, State};
 use serde_json::{Value, json};
+
+use crate::environment::Environment;
 
 /// The hidden command that Claude Code's hooks run.
 pub const HOOK_COMMAND: &str = "hook";
@@ -15,6 +17,37 @@ const AGENTS: &[(&str, &[&str])] = &[
     ("grok", &["--resume"]),
     ("opencode", &["--session"]),
 ];
+
+/// What to offer when the user starts something new.
+const CHOICES: &[(&str, Kind, &[&str])] = &[
+    ("Claude Code", Kind::Terminal, &["claude"]),
+    ("Codex", Kind::Terminal, &["codex"]),
+    ("Grok", Kind::Terminal, &["grok"]),
+    ("OpenCode", Kind::Terminal, &["opencode"]),
+    ("Claude Code (ACP)", Kind::Acp, &["claude-agent-acp"]),
+    ("OpenCode (ACP)", Kind::Acp, &["opencode", "acp"]),
+];
+
+/// The agents that are installed. This does not start any of them.
+pub fn installed(environment: &Environment) -> Vec<Agent> {
+    // Windows does not distinguish "PATH" from "Path".
+    let path = environment.iter().find(|(name, _)| name.eq_ignore_ascii_case("PATH"));
+    let directories: Vec<_> =
+        path.map_or(vec![], |(_, path)| std::env::split_paths(path).collect());
+    let endings: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat"] } else { &[""] };
+    let exists = |program: &str| {
+        directories.iter().any(|directory| {
+            endings.iter().any(|ending| directory.join(format!("{program}{ending}")).is_file())
+        })
+    };
+    let choices = CHOICES.iter().filter(|(_, _, command)| exists(command[0]));
+    let agent = |(name, kind, command): &(&str, Kind, &[&str])| Agent {
+        name: name.to_string(),
+        kind: *kind,
+        command: command.iter().map(|word| word.to_string()).collect(),
+    };
+    choices.map(agent).collect()
+}
 
 const SHELLS: &[&str] =
     &["bash", "cmd", "dash", "fish", "ksh", "nu", "powershell", "pwsh", "sh", "zsh"];
@@ -129,6 +162,17 @@ mod tests {
 
     fn words(line: &str) -> Vec<String> {
         line.split(' ').map(String::from).collect()
+    }
+
+    #[test]
+    fn finds_installed_agents() {
+        let directory = tempfile::tempdir().unwrap();
+        let ending = if cfg!(windows) { ".cmd" } else { "" };
+        std::fs::write(directory.path().join(format!("opencode{ending}")), "").unwrap();
+        let path = directory.path().to_str().unwrap().to_owned();
+        let found = installed(&Environment::from([("PATH".into(), path)]));
+        let names: Vec<_> = found.iter().map(|agent| agent.name.as_str()).collect();
+        assert_eq!(names, ["OpenCode", "OpenCode (ACP)"]);
     }
 
     #[test]

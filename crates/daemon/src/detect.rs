@@ -64,6 +64,9 @@ struct ConditionSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reading {
     State(State),
+    /// Only the title says so. Some titles look idle while the agent waits for
+    /// an answer.
+    IdleTitle,
     /// The screen shows something else for now, such as a help page.
     Unchanged,
     Unknown,
@@ -128,6 +131,9 @@ impl Detector {
             rule.condition.holds(text, lower)
         });
         match rule {
+            Some(Rule { state: Some(State::Idle), region: Region::Title, .. }) => {
+                Reading::IdleTitle
+            }
             Some(rule) => rule.state.map_or(Reading::Unchanged, Reading::State),
             None => Reading::Unknown,
         }
@@ -325,6 +331,7 @@ mod tests {
     fn read(detector: &Detector, agent: &str, title: &str, screen: &str) -> Option<State> {
         match detector.read(agent, title, screen) {
             Reading::State(state) => Some(state),
+            Reading::IdleTitle => Some(State::Idle),
             _ => None,
         }
     }

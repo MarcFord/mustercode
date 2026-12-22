@@ -26,6 +26,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Open the window
+    Open {
+        /// A project to show
+        directory: Option<PathBuf>,
+    },
     /// Control the background process that owns the sessions
     #[command(subcommand)]
     Daemon(DaemonCommand),
@@ -197,6 +202,7 @@ fn main() -> Result<()> {
                 stopped || info.turns > before.turns || info.state == State::NeedsYou
             })
         }
+        Command::Open { directory } => open(directory),
         Command::History { contains, all, limit } => {
             let mut client = Client::connect()?.context("the daemon is not running")?;
             let here = std::env::current_dir()?;
@@ -289,6 +295,25 @@ fn show(client: Client, session: SessionId) -> Result<()> {
 fn act(session: &str, request: impl FnOnce(SessionId) -> Request) -> Result<()> {
     let (mut client, info) = find(session)?;
     client.call(request(info.id))?;
+    Ok(())
+}
+
+/// Starts the window, which is a program of its own so that this one stays small.
+fn open(directory: Option<PathBuf>) -> Result<()> {
+    let name = format!("mustercode-window{}", std::env::consts::EXE_SUFFIX);
+    let program = std::env::current_exe()?.with_file_name(name);
+    let mut command = std::process::Command::new(&program);
+    if let Some(directory) = directory {
+        let directory = std::path::absolute(directory)?;
+        if !directory.is_dir() {
+            bail!("{} is not a directory", directory.display());
+        }
+        command.arg(directory);
+    }
+    let nowhere = std::process::Stdio::null;
+    command.stdin(nowhere()).stdout(nowhere()).stderr(nowhere());
+    mustercode_protocol::detach(&mut command);
+    command.spawn().with_context(|| format!("could not start {}", program.display()))?;
     Ok(())
 }
 

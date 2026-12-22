@@ -347,6 +347,9 @@ fn an_acp_agent_asks_and_is_answered() {
     assert!(shown.contains("Write a.txt\n    yes: Allow"), "{shown}");
     let request = shown.split_once("? request ").unwrap().1.split_once(':').unwrap().0;
     assert!(daemon.refused(&["answer", &id, request, "maybe"]).contains("no such request"));
+    let asks = daemon.info(&id).asks;
+    assert_eq!((asks.len(), asks[0].options.len()), (1, 2), "{asks:?}");
+    assert!(asks[0].request.is_some());
     daemon.run(&["answer", &id, request, "yes"]);
     daemon.until_state(&id, State::Done);
     let shown = daemon.run(&["read", &id]);

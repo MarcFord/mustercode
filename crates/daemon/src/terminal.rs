@@ -251,7 +251,9 @@ impl Terminal {
     }
 
     pub fn scroll(&self, lines: i32) {
-        lock(&self.buffer).scroll(lines);
+        let keys = lock(&self.buffer).scroll(lines);
+        // It only fails after the end, when there is nothing left to scroll.
+        let _ = keys.map(|keys| self.input.send(keys.into()));
     }
 
     pub fn bracketed_paste(&self) -> bool {
@@ -465,9 +467,25 @@ impl<L: EventListener> Buffer<L> {
         }
     }
 
-    fn scroll(&mut self, lines: i32) {
+    /// Full-screen programs have no history here, so they get the input that
+    /// they expect from a mouse wheel.
+    fn scroll(&mut self, lines: i32) -> Option<String> {
+        const WHEEL_LINES: usize = 3;
+        let mode = *self.term.mode();
+        let count = (lines.unsigned_abs() as usize).min(self.term.screen_lines());
+        if mode.contains(TermMode::SGR_MOUSE) && mode.intersects(TermMode::MOUSE_MODE) {
+            let (column, row) = (self.term.columns() / 2 + 1, self.term.screen_lines() / 2 + 1);
+            let button = if lines > 0 { 64 } else { 65 };
+            let wheel = format!("\x1b[<{button};{column};{row}M");
+            return Some(wheel.repeat(count.div_ceil(WHEEL_LINES)));
+        }
+        if mode.contains(TermMode::ALT_SCREEN) {
+            let start = if mode.contains(TermMode::APP_CURSOR) { "\x1bO" } else { "\x1b[" };
+            return Some(format!("{start}{}", if lines > 0 { 'A' } else { 'B' }).repeat(count));
+        }
         let offset = self.offset.saturating_add_signed(lines as isize);
         self.offset = offset.min(self.history.rows());
+        None
     }
 
     fn row(&self, row: usize) -> &[Cell] {
@@ -589,6 +607,17 @@ mod tests {
         assert_eq!(buffer.frame().cursor, None);
         buffer.scroll(-1000);
         assert_eq!(shown(&mut buffer), ["18", "19", ""]);
+    }
+
+    #[test]
+    fn full_screen_programs_scroll_themselves() {
+        let mut buffer = buffer(10, 6);
+        buffer.feed(&numbers(0..50));
+        assert_eq!(buffer.scroll(1), None);
+        buffer.feed(b"\x1b[?1049h");
+        assert_eq!(buffer.scroll(2).as_deref(), Some("\x1b[A\x1b[A"));
+        buffer.feed(b"\x1b[?1000h\x1b[?1006h");
+        assert_eq!(buffer.scroll(-3).as_deref(), Some("\x1b[<65;6;4M"));
     }
 
     #[test]

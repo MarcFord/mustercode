@@ -122,6 +122,8 @@ pub enum Request {
     Look {
         session: Option<SessionId>,
     },
+    /// Lists the agents that are installed.
+    Agents,
     /// Keeps a prompt that is still being written.
     SetDraft {
         session: SessionId,
@@ -178,6 +180,7 @@ pub enum Response {
     Overview(Overview),
     Text(String),
     Prompts(Vec<PastPrompt>),
+    Agents(Vec<Agent>),
     Started { session: SessionId },
     Content(Content),
 }
@@ -237,6 +240,14 @@ pub struct TaskInfo {
     pub project: PathBuf,
     /// Chosen by the user.
     pub name: Option<String>,
+}
+
+/// A program to start a session with.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Agent {
+    pub name: String,
+    pub kind: Kind,
+    pub command: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

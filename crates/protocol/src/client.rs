@@ -104,25 +104,33 @@ impl Client {
 }
 
 impl Sender {
+    /// For a client that chooses the ids itself.
+    pub fn send_call(&mut self, call: &Call) -> Result<()> {
+        let mut line = Vec::new();
+        send(&mut line, call)?;
+        self.stream.write_all(&line).context("the daemon has stopped")
+    }
+
     pub fn send(&mut self, request: Request) -> Result<u64> {
         self.last_id += 1;
-        let mut line = Vec::new();
-        send(&mut line, &Call { id: self.last_id, request })?;
-        self.stream.write_all(&line).context("the daemon has stopped")?;
+        self.send_call(&Call { id: self.last_id, request })?;
         Ok(self.last_id)
     }
 }
 
 impl Receiver {
+    /// Waits for the next event or reply.
+    pub fn message(&mut self) -> Result<ServerMessage> {
+        if let Some(event) = self.events.pop_front() {
+            return Ok(ServerMessage::Event(event));
+        }
+        receive(&mut self.reader)?.context("the daemon has stopped")
+    }
+
     /// Waits for the next event. Replies are ignored.
     pub fn event(&mut self) -> Result<Event> {
         loop {
-            if let Some(event) = self.events.pop_front() {
-                return Ok(event);
-            }
-            if let ServerMessage::Event(event) =
-                receive(&mut self.reader)?.context("the daemon has stopped")?
-            {
+            if let ServerMessage::Event(event) = self.message()? {
                 return Ok(event);
             }
         }

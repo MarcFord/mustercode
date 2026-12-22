@@ -1,0 +1,1026 @@
+//! The whole window: what is shown, and what each command does.
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
+
+use gpui_kit::{
+    component::{
+        ActiveTheme as _, Selectable as _, Sizable as _, TitleBar,
+        button::{Button, ButtonVariants as _},
+        h_flex,
+        resizable::{h_resizable, resizable_panel},
+        v_flex,
+    },
+    prelude::FluentBuilder as _,
+    *,
+};
+use mustercode_protocol::{
+    Agent, Event, Kind, Overview, Project, Request, Response, ServerMessage, SessionId,
+    SessionInfo, SessionSpec, State, TaskId, TerminalSize,
+};
+
+use crate::{
+    commands::{COMMANDS, Command, Run, key_text},
+    link::{FromDaemon, Link, Messages},
+    model::{OverviewExt as _, is_agent, session_title, split_command, state_text},
+    pane::{Pane, PaneEvent},
+    picker::{Choice, Picker},
+    sidebar::{self, Sidebar},
+    theme::state_dot,
+};
+
+/// Until the session is shown, which gives it its real size.
+const FIRST_SIZE: TerminalSize = TerminalSize { cols: 100, rows: 30 };
+const MOST_SPLITS: usize = 4;
+const LISTED: usize = 100;
+
+/// Which of a task's sessions are shown, next to each other.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Layout {
+    shown: Vec<SessionId>,
+    /// The one that the user is in.
+    current: usize,
+}
+
+impl Layout {
+    fn current(&self) -> Option<SessionId> {
+        self.shown.get(self.current).copied()
+    }
+
+    /// Shows a session in place of the current one, or goes to it.
+    fn go_to(&mut self, id: SessionId) {
+        if let Some(at) = self.shown.iter().position(|shown| *shown == id) {
+            self.current = at;
+        } else if let Some(current) = self.shown.get_mut(self.current) {
+            *current = id;
+        } else {
+            *self = Self { shown: vec![id], current: 0 };
+        }
+    }
+
+    fn split(&mut self, id: SessionId) {
+        if self.shown.contains(&id) || self.shown.len() >= MOST_SPLITS {
+            return self.go_to(id);
+        }
+        self.current = (self.current + 1).min(self.shown.len());
+        self.shown.insert(self.current, id);
+    }
+
+    fn keep(&mut self, exists: impl Fn(SessionId) -> bool) {
+        let current = self.current();
+        self.shown.retain(|id| exists(*id));
+        let at = self.shown.iter().position(|id| Some(*id) == current);
+        self.current = at.unwrap_or(self.current.min(self.shown.len().saturating_sub(1)));
+    }
+}
+
+pub struct Workspace {
+    pub link: Rc<Link>,
+    pub overview: Rc<Overview>,
+    pub picker: Option<Picker>,
+    /// The chosen entry of the inbox.
+    pub marked: Option<SessionId>,
+    pub inbox_focus: FocusHandle,
+    /// Has the focus when nothing else does, so that keys keep working.
+    focus: FocusHandle,
+    sidebar: Entity<Sidebar>,
+    agents: Vec<Agent>,
+    inbox: bool,
+    task: Option<TaskId>,
+    layouts: HashMap<TaskId, Layout>,
+    panes: Vec<Entity<Pane>>,
+    pane_events: Vec<Subscription>,
+    /// Go there once the daemon lists it. The flag asks for a split.
+    awaited: Option<(SessionId, bool)>,
+    /// What the daemon knows that the user is looking at.
+    looking: Option<SessionId>,
+    /// The last thing that went wrong.
+    problem: Option<SharedString>,
+    lost: bool,
+    _activation: Subscription,
+}
+
+impl Workspace {
+    pub fn new(
+        link: Rc<Link>,
+        messages: Messages,
+        project: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let overview = Rc::<Overview>::default();
+        let shown = sidebar::Shown { overview: overview.clone(), task: None, inbox: false };
+        let sidebar = Sidebar::new(cx.weak_entity(), shown);
+        let mut this = Self {
+            link: link.clone(),
+            overview,
+            picker: None,
+            marked: None,
+            inbox_focus: cx.focus_handle(),
+            focus: cx.focus_handle(),
+            sidebar: cx.new(|_| sidebar),
+            agents: vec![],
+            inbox: false,
+            task: None,
+            layouts: HashMap::new(),
+            panes: vec![],
+            pane_events: vec![],
+            awaited: None,
+            looking: None,
+            problem: None,
+            lost: false,
+            _activation: cx.observe_window_activation(window, |this, window, cx| {
+                this.tell_looking(window, cx);
+                cx.notify();
+            }),
+        };
+        this.focus.focus(window, cx);
+        this.use_link(link, messages, window, cx);
+        if let Some(path) = project {
+            this.link.send(Request::OpenProject { path });
+        }
+        this
+    }
+
+    fn use_link(
+        &mut self,
+        link: Rc<Link>,
+        messages: Messages,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.link = link;
+        self.lost = false;
+        self.looking = None;
+        self.panes.clear();
+        self.pane_events.clear();
+        self.problem = None;
+        self.watch(cx);
+        self.ask_agents(cx);
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(message) = messages.recv().await {
+                let received = this.update_in(cx, |this, window, cx| {
+                    this.receive(message, window, cx);
+                    // Several often arrive together. One drawing is enough.
+                    while let Ok(message) = messages.try_recv() {
+                        this.receive(message, window, cx);
+                    }
+                });
+                if received.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn watch(&self, cx: &mut Context<Self>) {
+        let this = cx.weak_entity();
+        self.link.ask(Request::Watch, move |answer, window, cx| {
+            let Response::Overview(overview) = answer else { return };
+            let _ = this.update(cx, |this, cx| this.set_overview(overview, window, cx));
+        });
+    }
+
+    fn ask_agents(&self, cx: &mut Context<Self>) {
+        let this = cx.weak_entity();
+        self.link.ask(Request::Agents, move |answer, window, cx| {
+            let Response::Agents(agents) = answer else { return };
+            let _ = this.update(cx, |this, cx| {
+                if this.agents != agents {
+                    this.agents = agents;
+                    this.update_picker(window, cx);
+                }
+            });
+        });
+    }
+
+    fn receive(&mut self, message: FromDaemon, window: &mut Window, cx: &mut Context<Self>) {
+        match message {
+            FromDaemon::Message(ServerMessage::Event(Event::Overview(overview))) => {
+                self.set_overview(overview, window, cx);
+            }
+            FromDaemon::Message(ServerMessage::Event(Event::Content { session, content })) => {
+                let pane = self.panes.iter().find(|pane| pane.read(cx).id() == session);
+                if let Some(pane) = pane.cloned() {
+                    pane.update(cx, |pane, cx| pane.show(content, cx));
+                }
+            }
+            FromDaemon::Message(ServerMessage::Reply { id, result }) => {
+                let then = self.link.answered(id);
+                match result {
+                    // It may use the workspace, which is in use here.
+                    Ok(answer) => {
+                        if let Some(then) = then {
+                            window.defer(cx, move |window, cx| then(answer, window, cx));
+                        }
+                    }
+                    Err(problem) => self.report(problem, cx),
+                }
+            }
+            FromDaemon::Lost(reason) => {
+                self.lost = true;
+                self.report(reason, cx);
+            }
+        }
+    }
+
+    fn report(&mut self, problem: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.problem = Some(problem.into());
+        cx.notify();
+    }
+
+    fn set_overview(&mut self, overview: Overview, window: &mut Window, cx: &mut Context<Self>) {
+        // What was next to the current task, in case that is gone now.
+        let old = self.overview.ordered_tasks();
+        let at = old.iter().position(|task| Some(task.id) == self.task).unwrap_or(0);
+        self.overview = Rc::new(overview);
+        if self.task.is_none_or(|task| self.overview.task(task).is_none()) {
+            let tasks = self.overview.ordered_tasks();
+            self.task = tasks.get(at).or(tasks.last()).map(|task| task.id);
+        }
+        if let Some((id, split)) = self.awaited
+            && let Some(task) = self.overview.session(id).map(|session| session.task)
+        {
+            self.awaited = None;
+            self.inbox = false;
+            self.task = Some(task);
+            let layout = self.layouts.entry(task).or_default();
+            if split { layout.split(id) } else { layout.go_to(id) }
+        }
+        self.sync(window, cx);
+    }
+
+    /// Makes the panes, the sidebar and the daemon agree with what should be
+    /// shown. Everything that changes that ends with this.
+    fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let overview = self.overview.clone();
+        self.layouts.retain(|task, layout| {
+            layout.keep(|id| overview.session(id).is_some_and(|session| session.task == *task));
+            overview.task(*task).is_some()
+        });
+        let mut shown: &[SessionId] = &[];
+        if let Some(task) = self.task.filter(|_| !self.inbox) {
+            let layout = self.layouts.entry(task).or_default();
+            if layout.shown.is_empty() {
+                let mut sessions = overview.sessions_of(task);
+                let needing = overview.sessions_of(task).find(|s| s.state == State::NeedsYou);
+                if let Some(session) = needing.or_else(|| sessions.next()) {
+                    layout.go_to(session.id);
+                }
+            }
+            shown = &layout.shown;
+        }
+
+        let had: Vec<SessionId> = self.panes.iter().map(|pane| pane.read(cx).id()).collect();
+        if had != shown {
+            let mut old = std::mem::take(&mut self.panes);
+            for id in shown {
+                let kept = old.iter().position(|pane| pane.read(cx).id() == *id);
+                let pane = kept.map(|at| old.swap_remove(at)).or_else(|| {
+                    let info = overview.session(*id)?.clone();
+                    let project = overview.task(info.task)?.project.clone();
+                    let link = self.link.clone();
+                    Some(cx.new(|cx| Pane::new(info, project, link, window, cx)))
+                });
+                self.panes.extend(pane);
+            }
+            for pane in old {
+                pane.update(cx, |pane, cx| pane.hide(cx));
+            }
+            let events = self.panes.iter().map(|pane| {
+                cx.subscribe_in(pane, window, |this, pane, event: &PaneEvent, window, cx| {
+                    let PaneEvent::Focused = event;
+                    let id = pane.read(cx).id();
+                    this.entered(id, window, cx);
+                })
+            });
+            self.pane_events = events.collect();
+            if self.picker.is_none() {
+                self.focus_content(window, cx);
+            }
+        }
+        for pane in &self.panes {
+            let id = pane.read(cx).id();
+            if let Some(info) = overview.session(id) {
+                pane.update(cx, |pane, cx| pane.set_info(info, cx));
+            }
+        }
+        let shown = sidebar::Shown { overview, task: self.task, inbox: self.inbox };
+        self.sidebar.update(cx, |sidebar, cx| sidebar.show(shown, cx));
+        self.tell_looking(window, cx);
+        cx.notify();
+    }
+
+    /// The daemon does not notify about what the user has in front of them.
+    fn tell_looking(&mut self, window: &Window, _: &mut Context<Self>) {
+        let current = self.current().filter(|_| window.is_window_active());
+        if self.looking != current {
+            self.looking = current;
+            self.link.send(Request::Look { session: current });
+        }
+    }
+
+    /// The user went into one of the panes.
+    fn entered(&mut self, id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(layout) = self.task.and_then(|task| self.layouts.get_mut(&task))
+            && layout.current() != Some(id)
+            && layout.shown.contains(&id)
+        {
+            layout.go_to(id);
+            self.sync(window, cx);
+        }
+    }
+
+    pub fn focus_content(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pane) = self.current_pane(cx) {
+            pane.update(cx, |pane, cx| pane.focus(window, cx));
+        } else if self.inbox {
+            self.inbox_focus.focus(window, cx);
+        } else {
+            self.focus.focus(window, cx);
+        }
+    }
+
+    fn current(&self) -> Option<SessionId> {
+        let task = self.task.filter(|_| !self.inbox)?;
+        self.layouts.get(&task)?.current()
+    }
+
+    fn current_info(&self) -> Option<&SessionInfo> {
+        self.overview.session(self.current()?)
+    }
+
+    fn current_pane(&self, cx: &App) -> Option<Entity<Pane>> {
+        let id = self.current()?;
+        self.panes.iter().find(|pane| pane.read(cx).id() == id).cloned()
+    }
+
+    // Going somewhere
+
+    pub fn go_to(&mut self, task: TaskId, window: &mut Window, cx: &mut Context<Self>) {
+        self.task = Some(task);
+        self.inbox = false;
+        self.sync(window, cx);
+        self.focus_content(window, cx);
+    }
+
+    pub fn open_session(&mut self, id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(task) = self.overview.session(id).map(|session| session.task) else {
+            self.awaited = Some((id, false));
+            return;
+        };
+        self.layouts.entry(task).or_default().go_to(id);
+        self.go_to(task, window, cx);
+    }
+
+    fn show_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.inbox = !self.inbox;
+        self.marked = None;
+        self.sync(window, cx);
+        self.focus_content(window, cx);
+    }
+
+    fn next_needs_you(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let inbox = self.overview.inbox();
+        let waiting: Vec<_> =
+            inbox.iter().filter(|s| s.state == State::NeedsYou).map(|s| s.id).collect();
+        let at = waiting.iter().position(|id| Some(*id) == self.current());
+        let next = at.map_or(0, |at| (at + 1) % waiting.len());
+        match waiting.get(next) {
+            Some(id) => self.open_session(*id, window, cx),
+            None => self.report("No agent needs you", cx),
+        }
+    }
+
+    fn step_task(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let tasks = self.overview.ordered_tasks();
+        let at = tasks.iter().position(|task| Some(task.id) == self.task);
+        let next = step_from(at, step, tasks.len()).map(|at| tasks[at].id);
+        if let Some(task) = next {
+            self.go_to(task, window, cx);
+        }
+    }
+
+    fn step_session(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(task) = self.task else { return };
+        let sessions: Vec<_> = self.overview.sessions_of(task).map(|s| s.id).collect();
+        let at = sessions.iter().position(|id| Some(*id) == self.current());
+        if let Some(at) = step_from(at, step, sessions.len()) {
+            self.open_session(sessions[at], window, cx);
+        }
+    }
+
+    fn next_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(layout) = self.task.and_then(|task| self.layouts.get_mut(&task)) {
+            layout.current = (layout.current + 1) % layout.shown.len().max(1);
+            self.sync(window, cx);
+            self.focus_content(window, cx);
+        }
+    }
+
+    // Starting something
+
+    fn start(
+        &mut self,
+        agent: &Agent,
+        cwd: PathBuf,
+        task: Option<TaskId>,
+        split: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let spec =
+            SessionSpec { kind: agent.kind, command: agent.command.clone(), cwd, name: None, task };
+        let this = cx.weak_entity();
+        self.link.ask(Request::Start { spec, size: FIRST_SIZE }, move |answer, window, cx| {
+            let Response::Started { session } = answer else { return };
+            let _ = this.update(cx, |this, cx| {
+                this.awaited = Some((session, split));
+                // It may be in the list already.
+                let overview = Overview::clone(&this.overview);
+                this.set_overview(overview, window, cx);
+            });
+        });
+    }
+
+    /// The project of the current task, or the first one.
+    fn project(&self) -> Option<PathBuf> {
+        let task = self.task.and_then(|task| self.overview.task(task));
+        let first = || self.overview.projects.first().map(|project| project.path.clone());
+        task.map(|task| task.project.clone()).or_else(first)
+    }
+
+    /// Choices of what to start. An empty command is the user's shell.
+    fn agent_choices(
+        &self,
+        query: &str,
+        start: impl Fn(&Agent, &mut Workspace, &mut Window, &mut Context<Workspace>) + Clone + 'static,
+    ) -> Vec<Choice> {
+        let shell = Agent { name: "Terminal".into(), kind: Kind::Terminal, command: vec![] };
+        let mut agents = self.agents.clone();
+        agents.push(shell);
+        let typed = query.to_lowercase();
+        agents.retain(|agent| agent.name.to_lowercase().contains(&typed));
+        let command = split_command(query);
+        if !command.is_empty() {
+            let name = format!("Run “{}”", query.trim());
+            agents.push(Agent { name, kind: Kind::Terminal, command });
+        }
+        let choice = |agent: Agent| {
+            let start = start.clone();
+            Choice::new(agent.name.clone(), move |this, window, cx| start(&agent, this, window, cx))
+        };
+        agents.into_iter().map(choice).collect()
+    }
+
+    /// Asks what to start a new task with.
+    pub fn pick_agent(
+        &mut self,
+        project: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = project.or_else(|| self.project()) else {
+            return self.pick_folder(window, cx);
+        };
+        self.ask_agents(cx);
+        let name = Project { path: project.clone() }.name();
+        let picker = Picker::new(
+            format!("New task in {name}"),
+            "Choose an agent, or type a command to run",
+            window,
+            cx,
+        );
+        let picker = picker.find(move |query, this, _, _| {
+            let path = project.clone();
+            let mut choices = this.agent_choices(query, move |agent, this, _, cx| {
+                this.start(agent, path.clone(), None, false, cx);
+            });
+            if query.is_empty() && this.overview.projects.len() > 1 {
+                choices.push(Choice::new("In another project…", |this, window, cx| {
+                    this.pick_project("New task in", window, cx, |this, path, window, cx| {
+                        this.pick_agent(Some(path), window, cx);
+                    });
+                }));
+            }
+            choices
+        });
+        self.open_picker(picker, window, cx);
+    }
+
+    fn pick_addition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(task), Some(project)) = (self.task, self.project()) else {
+            return self.pick_agent(None, window, cx);
+        };
+        self.ask_agents(cx);
+        let hint = "Choose an agent, or type a command to run";
+        let picker = Picker::new("Add to this task", hint, window, cx);
+        let picker = picker.find(move |query, this, _, _| {
+            let path = project.clone();
+            this.agent_choices(query, move |agent, this, _, cx| {
+                this.start(agent, path.clone(), Some(task), false, cx);
+            })
+        });
+        self.open_picker(picker, window, cx);
+    }
+
+    fn new_terminal(&mut self, split: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.project() else { return self.pick_folder(window, cx) };
+        let shell = Agent { name: String::new(), kind: Kind::Terminal, command: vec![] };
+        self.start(&shell, project, self.task, split, cx);
+    }
+
+    fn pick_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(task) = self.task.filter(|_| !self.inbox) else { return };
+        let shown = self.layouts.get(&task).map_or(vec![], |layout| layout.shown.clone());
+        let others = self.overview.sessions_of(task).filter(|s| !shown.contains(&s.id));
+        let mut choices: Vec<_> = others
+            .map(|session| {
+                let id = session.id;
+                Choice::new(session_title(session), move |this, window, cx| {
+                    this.layouts.entry(task).or_default().split(id);
+                    this.go_to(task, window, cx);
+                })
+                .detail(Some(state_text(session.state)))
+            })
+            .collect();
+        choices.push(Choice::new("New terminal", |this, window, cx| {
+            this.new_terminal(true, window, cx);
+        }));
+        let picker = Picker::new("Show next to this tab", "Choose a tab", window, cx);
+        self.open_picker(picker.choices(choices), window, cx);
+    }
+
+    // Projects
+
+    fn pick_project(
+        &mut self,
+        title: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl Fn(&mut Self, PathBuf, &mut Window, &mut Context<Self>) + Clone + 'static,
+    ) {
+        let choice = |project: &Project| {
+            let (path, then) = (project.path.clone(), then.clone());
+            Choice::new(project.name(), move |this, window, cx| {
+                then(this, path.clone(), window, cx);
+            })
+            .detail(Some(project.path.display().to_string()))
+        };
+        let choices = self.overview.projects.iter().map(choice).collect();
+        let picker = Picker::new(title, "Choose a project", window, cx);
+        self.open_picker(picker.choices(choices), window, cx);
+    }
+
+    /// Asks for a folder by its path. This needs no file dialog, which some
+    /// Linux desktops do not have.
+    fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picker = Picker::new("Open a project", "Type the path of a folder", window, cx);
+        let picker = picker.find(|query, _, _, _| folder_choices(query));
+        let near = self.project().and_then(|path| Some(path.parent()?.to_owned()));
+        let start = near.or_else(std::env::home_dir).unwrap_or_default();
+        picker.set_query(format!("{}{}", start.display(), std::path::MAIN_SEPARATOR), window, cx);
+        self.open_picker(picker, window, cx);
+    }
+
+    fn pick_folder_in(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        self.pick_folder(window, cx);
+        if let Some(picker) = &self.picker {
+            let path = format!("{}{}", path.display(), std::path::MAIN_SEPARATOR);
+            picker.set_query(path, window, cx);
+        }
+        self.update_picker(window, cx);
+    }
+
+    // Names, and ending things
+
+    fn rename(
+        &mut self,
+        title: &'static str,
+        old: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        request: impl Fn(Option<String>) -> Request + Clone + 'static,
+    ) {
+        let picker = Picker::new(title, "Type a name", window, cx).find(move |query, _, _, _| {
+            let name = Some(query.trim().to_owned()).filter(|name| !name.is_empty());
+            let label = match &name {
+                Some(name) => format!("Name it “{name}”"),
+                None => "Use its own title".into(),
+            };
+            let request = request.clone();
+            vec![Choice::new(label, move |this, _, _| {
+                this.link.send(request(name.clone()));
+            })]
+        });
+        picker.set_query(old, window, cx);
+        self.open_picker(picker, window, cx);
+    }
+
+    fn confirm(
+        &mut self,
+        title: String,
+        yes: &'static str,
+        request: Request,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let choices = vec![
+            Choice::new("Keep it", |_, _, _| {}),
+            Choice::new(yes, move |this, _, _| {
+                this.link.send(request.clone());
+            }),
+        ];
+        let picker = Picker::new(title, "Are you sure?", window, cx).choices(choices);
+        self.open_picker(picker, window, cx);
+    }
+
+    fn close_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(info) = self.current_info() else { return };
+        let request = Request::Close { session: info.id };
+        // Closing a terminal with nothing but a shell loses nothing. Of other
+        // programs we cannot say that.
+        if info.state == State::Exited || (!is_agent(info) && info.command.is_empty()) {
+            self.link.send(request);
+            return;
+        }
+        let title = format!("Close “{}”? This ends its program.", session_title(info));
+        self.confirm(title, "End it and close the tab", request, window, cx);
+    }
+
+    fn close_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(task) = self.task.and_then(|task| self.overview.task(task)) else { return };
+        let count = self.overview.sessions_of(task.id).count();
+        let title = self.overview.task_title(task);
+        let request = Request::CloseTask { task: task.id };
+        let title = format!("Close “{title}”? This ends {count} program(s).");
+        self.confirm(title, "End everything in it and close it", request, window, cx);
+    }
+
+    // Commands
+
+    fn pick_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entries = COMMANDS.iter().filter(|entry| entry.0 != Command::Palette);
+        let choice = |(command, name, ..): &(Command, &'static str, _, _)| {
+            let command = *command;
+            Choice::new(*name, move |this, window, cx| this.run(command, window, cx))
+                .detail(key_text(command))
+        };
+        let choices = entries.map(choice).collect();
+        let picker = Picker::new("Commands", "Type what you want to do", window, cx);
+        self.open_picker(picker.choices(choices), window, cx);
+    }
+
+    fn pick_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tasks = self.overview.ordered_tasks();
+        let choice = |task: &&mustercode_protocol::TaskInfo| {
+            let id = task.id;
+            let project = Project { path: task.project.clone() }.name();
+            let title = self.overview.task_title(task);
+            Choice::new(format!("{project} · {title}"), move |this, window, cx| {
+                this.go_to(id, window, cx);
+            })
+            .detail(Some(state_text(self.overview.task_state(id))))
+        };
+        let choices = tasks.iter().map(choice).collect();
+        let picker = Picker::new("Go to a task", "Type part of its name", window, cx);
+        self.open_picker(picker.choices(choices), window, cx);
+    }
+
+    fn pick_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.current_pane(cx).and_then(|_| self.project()) else { return };
+        let picker = Picker::new("Earlier prompts", "Search in this project", window, cx);
+        self.open_picker(picker, window, cx);
+        // The daemon searches. Its answer is used if the text is still the same.
+        let find = move |query: &str, this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+            let (weak, asked) = (cx.weak_entity(), query.to_owned());
+            let request = Request::Prompts {
+                project: Some(project.clone()),
+                contains: asked.clone(),
+                limit: LISTED,
+            };
+            this.link.ask(request, move |answer, _, cx| {
+                let Response::Prompts(prompts) = answer else { return };
+                let choice = |prompt: mustercode_protocol::PastPrompt| {
+                    let line = prompt.text.lines().next().unwrap_or_default().to_owned();
+                    let more = prompt.text.lines().count().saturating_sub(1);
+                    Choice::new(line, move |this: &mut Self, window, cx| {
+                        if let Some(pane) = this.current_pane(cx) {
+                            let text = prompt.text.clone();
+                            pane.update(cx, |pane, cx| pane.use_prompt(text, window, cx));
+                        }
+                    })
+                    .detail((more > 0).then(|| format!("+{more} lines")))
+                };
+                let _ = weak.update(cx, |this, cx| {
+                    if let Some(picker) = &mut this.picker
+                        && picker.query(cx) == asked
+                    {
+                        picker.choices = prompts.into_iter().map(choice).collect();
+                        cx.notify();
+                    }
+                });
+            });
+            this.picker.as_ref().map_or(vec![], |picker| picker.choices.clone())
+        };
+        self.picker = self.picker.take().map(|picker| picker.find(find));
+        self.update_picker(window, cx);
+    }
+
+    fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.lost {
+            let (link, messages) = Link::connect();
+            self.use_link(link, messages, window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_picker(window, cx);
+        if !self.lost && self.problem.take().is_some() {
+            cx.notify();
+        }
+        let session = self.current();
+        let pane = self.current_pane(cx);
+        match command {
+            Command::Palette => self.pick_command(window, cx),
+            Command::Inbox => self.show_inbox(window, cx),
+            Command::NextNeedsYou => self.next_needs_you(window, cx),
+            Command::GoToTask => self.pick_task(window, cx),
+            Command::NextTask => self.step_task(1, window, cx),
+            Command::PreviousTask => self.step_task(-1, window, cx),
+            Command::NewTask => self.pick_agent(None, window, cx),
+            Command::AddAgent => self.pick_addition(window, cx),
+            Command::NewTerminal => self.new_terminal(false, window, cx),
+            Command::OpenProject => self.pick_folder(window, cx),
+            Command::CloseProject => {
+                self.pick_project("Close a project", window, cx, |this, path, _, _| {
+                    this.link.send(Request::CloseProject { path });
+                });
+            }
+            Command::RenameTask => {
+                let Some(task) = self.task.and_then(|task| self.overview.task(task)) else {
+                    return;
+                };
+                let (id, old) = (task.id, task.name.clone().unwrap_or_default());
+                self.rename("Rename this task", old, window, cx, move |name| Request::RenameTask {
+                    task: id,
+                    name,
+                });
+            }
+            Command::CloseTask => self.close_task(window, cx),
+            Command::NextSession => self.step_session(1, window, cx),
+            Command::PreviousSession => self.step_session(-1, window, cx),
+            Command::RenameSession => {
+                let Some(info) = self.current_info() else { return };
+                let (id, old) = (info.id, info.name.clone().unwrap_or_default());
+                self.rename("Rename this tab", old, window, cx, move |name| Request::Rename {
+                    session: id,
+                    name,
+                });
+            }
+            Command::RestartSession => {
+                if let Some(session) = session {
+                    self.link.send(Request::Restart { session });
+                }
+            }
+            Command::CloseSession => self.close_session(window, cx),
+            Command::Split => self.pick_split(window, cx),
+            Command::CloseSplit => {
+                if let (Some(task), Some(session)) = (self.task, session) {
+                    self.layouts.insert(task, Layout { shown: vec![session], current: 0 });
+                    self.sync(window, cx);
+                }
+            }
+            Command::NextSplit => self.next_split(window, cx),
+            Command::WritePrompt => {
+                if let Some(pane) = pane {
+                    pane.update(cx, |pane, cx| pane.write_prompt(window, cx));
+                }
+            }
+            Command::PromptHistory => self.pick_prompt(window, cx),
+            Command::StopTurn => match self.current_info() {
+                Some(info) if info.kind == Kind::Acp => {
+                    self.link.send(Request::Cancel { session: info.id });
+                }
+                // The key that interrupts every agent we know. It approves nothing.
+                Some(info) if is_agent(info) && info.state == State::Working => {
+                    let data = "\x1b".into();
+                    self.link.send(Request::Input { session: info.id, data });
+                }
+                _ => {}
+            },
+            Command::Copy => {
+                if let Some(pane) = pane {
+                    pane.update(cx, |pane, cx| pane.copy(cx));
+                }
+            }
+            Command::Paste => {
+                if let Some(pane) = pane {
+                    pane.update(cx, |pane, cx| pane.paste(window, cx));
+                }
+            }
+            Command::Reconnect => self.reconnect(window, cx),
+            Command::Quit => window.remove_window(),
+        }
+    }
+
+    // Drawing
+
+    fn tabs(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let task = self.task.filter(|_| !self.inbox)?;
+        let shown = self.layouts.get(&task)?;
+        let tab = |session: &SessionInfo| {
+            let id = session.id;
+            let dot = state_dot(session.state, cx);
+            let title = div().max_w(px(220.)).truncate().child(session_title(session));
+            Button::new(("tab", id as usize))
+                .small()
+                .ghost()
+                .selected(shown.shown.contains(&id))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .when(is_agent(session), |tab| tab.child(dot))
+                        .child(title)
+                        .when(shown.current() != Some(id), |tab| tab.opacity(0.7)),
+                )
+                .when(shown.current() == Some(id), |tab| tab.bg(cx.theme().sidebar_accent))
+                .on_click(cx.listener(move |this, _, window, cx| this.open_session(id, window, cx)))
+        };
+        let tabs: Vec<_> = self.overview.sessions_of(task).map(tab).collect();
+        let add = Button::new("add").label("+").small().ghost().tooltip("Add to this task");
+        let add = add.on_click(|_, window, cx| {
+            window.dispatch_action(Box::new(Run(Command::AddAgent)), cx);
+        });
+        Some(
+            h_flex()
+                .id("tabs")
+                .flex_none()
+                .w_full()
+                .overflow_x_scroll()
+                .p_1()
+                .gap_1()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .children(tabs)
+                .child(add),
+        )
+    }
+
+    fn welcome(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let button = |id: &'static str, label: &'static str, command: Command| {
+            let label = match key_text(command) {
+                Some(keys) => format!("{label}  {keys}"),
+                None => label.to_owned(),
+            };
+            Button::new(id).label(label).outline().on_click(move |_, window, cx| {
+                window.dispatch_action(Box::new(Run(command)), cx);
+            })
+        };
+        let empty = self.overview.projects.is_empty();
+        let text = if empty { "Open a project to begin." } else { "Start a task to begin." };
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_4()
+            .child(div().text_color(cx.theme().muted_foreground).child(text))
+            .when(!empty, |v| v.child(button("start", "New task", Command::NewTask)))
+            .child(button("open", "Open a project", Command::OpenProject))
+    }
+
+    fn content(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.inbox {
+            return self.inbox_view(cx).into_any_element();
+        }
+        if self.panes.is_empty() {
+            return self.welcome(cx).into_any_element();
+        }
+        let current = self.current();
+        let several = self.panes.len() > 1;
+        let (line, active) = (cx.theme().border, cx.theme().ring);
+        let panes = self.panes.iter().map(|pane| {
+            let is_current = Some(pane.read(cx).id()) == current;
+            // Drawn again only when it changes.
+            let view = pane.clone().cached(StyleRefinement::default().size_full());
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .when(several, |pane| {
+                    pane.border_t_2().border_color(if is_current { active } else { line })
+                })
+                .child(view)
+        });
+        h_flex().size_full().gap_px().bg(line).children(panes).into_any_element()
+    }
+
+    fn problem(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let text = self.problem.clone()?;
+        let again = Button::new("reconnect").label("Connect again").small().outline();
+        Some(
+            h_flex()
+                .id("problem")
+                .flex_none()
+                .w_full()
+                .px_3()
+                .py_1()
+                .gap_3()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .text_sm()
+                .text_color(cx.theme().warning)
+                .child(div().flex_1().min_w_0().child(text))
+                .when(self.lost, |bar| {
+                    bar.child(
+                        again.on_click(
+                            cx.listener(|this, _, window, cx| this.reconnect(window, cx)),
+                        ),
+                    )
+                }),
+        )
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Some Linux desktops leave the title bar to the program.
+        let own_title = matches!(window.window_decorations(), Decorations::Client { .. });
+        let content = v_flex()
+            .size_full()
+            .min_w_0()
+            .children(self.tabs(cx))
+            .child(div().flex_1().min_h_0().child(self.content(cx)))
+            .children(self.problem(cx));
+        let sidebar = self.sidebar.clone().cached(StyleRefinement::default().size_full());
+        let panels = h_resizable("main")
+            .child(resizable_panel().size(px(260.)).size_range(px(160.)..px(480.)).child(sidebar))
+            .child(resizable_panel().child(content));
+        v_flex()
+            .id("workspace")
+            .key_context("Workspace")
+            .track_focus(&self.focus)
+            .relative()
+            .size_full()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .on_action(cx.listener(|this, Run(command): &Run, window, cx| {
+                this.run(*command, window, cx);
+            }))
+            .when(own_title, |v| v.child(TitleBar::new().child("Mustercode")))
+            .child(div().flex_1().min_h_0().w_full().child(panels))
+            .children(self.picker_view(cx))
+    }
+}
+
+/// The position after some steps, going around at the ends.
+fn step_from(at: Option<usize>, step: isize, count: usize) -> Option<usize> {
+    let count = isize::try_from(count).ok().filter(|count| *count > 0)?;
+    let next = at.map_or(0, |at| (at as isize + step).rem_euclid(count));
+    usize::try_from(next).ok()
+}
+
+/// The folder that was typed, and the ones it could become.
+fn folder_choices(typed: &str) -> Vec<Choice> {
+    let home = std::env::home_dir().unwrap_or_default();
+    let path = match typed.strip_prefix('~') {
+        Some(rest) => home.join(rest.trim_start_matches(std::path::is_separator)),
+        None => PathBuf::from(typed),
+    };
+    let mut choices = Vec::new();
+    if path.is_absolute() && path.is_dir() {
+        let open = path.clone();
+        choices.push(Choice::new(format!("Open {}", path.display()), move |this, _, _| {
+            this.link.send(Request::OpenProject { path: open.clone() });
+        }));
+    }
+    let (parent, start) = if typed.ends_with(std::path::is_separator) {
+        (Some(path.as_path()), String::new())
+    } else {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+        (path.parent(), name)
+    };
+    let entries = parent.filter(|parent| parent.is_absolute()).map(std::fs::read_dir);
+    let mut folders: Vec<PathBuf> = entries
+        .and_then(Result::ok)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|entry| {
+            let name = entry.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+            name.starts_with(&start) && (start.starts_with('.') || !name.starts_with('.'))
+        })
+        .filter(|entry| *entry != path && entry.is_dir())
+        .collect();
+    folders.sort();
+    choices.extend(folders.into_iter().take(LISTED).map(|folder| {
+        let name = folder.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        Choice::new(name, move |this, window, cx| this.pick_folder_in(&folder, window, cx))
+            .detail(Some("folder"))
+    }));
+    choices
+}
