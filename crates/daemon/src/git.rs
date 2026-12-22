@@ -15,7 +15,7 @@ use mustercode_protocol::{Against, Changes, Commit, Unfinished, Worktree};
 use crate::{environment::Environment, platform};
 
 /// More than this is not reviewed by hand, and would only cost memory.
-const MAX_PATCH: u64 = 4 * 1024 * 1024;
+const MAX_PATCH: u64 = 1024 * 1024;
 const MAX_ERROR: usize = 2000;
 /// They would make git work on another repository.
 const REMOVED: &[&str] = &["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX"];
@@ -644,7 +644,7 @@ mod tests {
         let repository = Repository::with_commit();
         let main = repository.main();
         for name in ["b", "c", "d"] {
-            std::fs::write(main.join(name), format!("{name} line\n").repeat(300_000)).unwrap();
+            std::fs::write(main.join(name), format!("{name} line\n").repeat(70_000)).unwrap();
         }
         let changes = repository.git(&main).changes(None, &Against::Base).unwrap();
         assert!(changes.cut && changes.patch.len() as u64 <= MAX_PATCH);

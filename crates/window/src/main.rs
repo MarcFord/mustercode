@@ -31,6 +31,7 @@ use gpui_kit::*;
 use crate::{link::Link, settings::Settings, workspace::Workspace};
 
 fn main() {
+    mustercode_protocol::share_memory();
     let project = std::env::args_os().nth(1).map(PathBuf::from);
     let project = project.and_then(|path| std::path::absolute(path).ok());
     // Connecting does not hold up the first drawing.

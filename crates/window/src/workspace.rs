@@ -362,6 +362,25 @@ impl Workspace {
     }
 
     fn sync_side(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = |this: &Self| {
+            let review = this.review.as_ref().map(Entity::entity_id);
+            review.or(this.editor.as_ref().map(|(_, editor)| editor.entity_id()))
+        };
+        let before = shown(self);
+        self.open_shown_side(window, cx);
+        if before.is_some() && before != shown(self) {
+            // The memory of a large change would stay ours. What was drawn last
+            // still holds on to it for a moment.
+            let timer = cx.background_executor().timer(std::time::Duration::from_secs(1));
+            let release = async move {
+                timer.await;
+                mustercode_protocol::release_memory();
+            };
+            cx.background_executor().spawn(release).detach();
+        }
+    }
+
+    fn open_shown_side(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let task = self.task.filter(|_| !self.inbox).and_then(|id| self.overview.task(id)).cloned();
         let layout = task.as_ref().and_then(|task| self.layouts.get(&task.id));
         let side = layout.map_or(Side::Closed, |layout| layout.side.clone());

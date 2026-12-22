@@ -11,6 +11,29 @@ use std::{
 
 use crate::Paths;
 
+/// Gives memory that we have freed back to the system.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn release_memory() {
+    // SAFETY: has no requirements.
+    unsafe { libc::malloc_trim(0) };
+}
+
+/// Keeps the memory of all threads together, so that more of it can be given
+/// back. Call it before there are other threads.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn share_memory() {
+    // SAFETY: has no requirements.
+    unsafe { libc::mallopt(libc::M_ARENA_MAX, 1) };
+}
+
+/// Not needed elsewhere, or not known to help.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn share_memory() {}
+
+/// Not needed elsewhere, or not known to help.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn release_memory() {}
+
 pub fn default_paths() -> Option<Paths> {
     let home = std::env::home_dir()?;
     let from = |variable: &str| {

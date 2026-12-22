@@ -53,17 +53,6 @@ pub fn login_shell(program: &str, argument: &str) -> Option<Command> {
     Some(command)
 }
 
-/// Gives memory that we have freed back to the system.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-pub fn release_memory() {
-    // SAFETY: has no requirements.
-    unsafe { libc::malloc_trim(0) };
-}
-
-/// Not needed elsewhere, or not known to help.
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-pub fn release_memory() {}
-
 pub fn default_shell() -> String {
     std::env::var("SHELL").ok().filter(|shell| !shell.is_empty()).unwrap_or("/bin/sh".into())
 }

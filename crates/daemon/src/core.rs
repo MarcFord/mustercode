@@ -688,7 +688,7 @@ impl Daemon {
             }
         }
         if freed {
-            platform::release_memory();
+            mustercode_protocol::release_memory();
         }
         again
     }
@@ -900,7 +900,7 @@ impl Daemon {
                 std::thread::sleep(GRACE);
                 program.kill();
                 drop(program);
-                platform::release_memory();
+                mustercode_protocol::release_memory();
             });
         }
         Ok(())

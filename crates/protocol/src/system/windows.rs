@@ -11,6 +11,12 @@ use crate::Paths;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Not known to help here.
+pub fn release_memory() {}
+
+/// Not known to help here.
+pub fn share_memory() {}
+
 pub fn default_paths() -> Option<Paths> {
     // Windows gives only the user, administrators and the system access to it.
     let state = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Mustercode");

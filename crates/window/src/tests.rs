@@ -578,3 +578,14 @@ fn a_comment_stays_with_its_line(cx: &mut TestAppContext) {
     test.press("x", cx);
     assert_eq!(test.review_sent().unwrap().comments, [comment(21, "added")]);
 }
+
+#[gpui_kit::test]
+fn a_closed_review_is_forgotten(cx: &mut TestAppContext) {
+    let test = Test::new(three(), cx);
+    test.review(cx);
+    let review = test.workspace.read_with(cx, |this, _| this.review.as_ref().unwrap().downgrade());
+    test.run(Command::Review, cx);
+    // The last drawing still had it.
+    test.run(Command::NextTask, cx);
+    assert!(review.upgrade().is_none());
+}

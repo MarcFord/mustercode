@@ -8,8 +8,8 @@ decisions and marks which are still proposed.
 
 Stage 0 is done. `spikes/stage0` is a throwaway prototype, not the product: read
 its README for lessons, but do not build on its code.
-Stage 1, the daemon and command line tool, is done and in `crates`. Stage 2,
-the window, is being built. `docs/platforms.md` lists what each system lacks.
+Stages 1 (the daemon and command line tool) and 2 (the window) are done and in
+`crates`. Stage 3, tasks and review, is being built. `docs/platforms.md` lists what each system lacks.
 
 ## Commands
 
@@ -56,6 +56,9 @@ Low memory use and speed guide every decision. This is why we use Rust.
 - Until messages are logged and chains are limited, programs inside a session
   may read other sessions but not control them.
 - Never send Enter to an agent that is waiting for an answer: it could approve.
+- Only the daemon runs git, in `crates/daemon/src/git.rs`. Never change the
+  user's index just to look at changes.
+- A request that runs git is slow: add it to `Request::is_slow`.
 - After a restart, run again only shells and known agents, never other commands.
 - Do not use a terminal or agent while holding the session lock. See the note at
   the top of `crates/daemon/src/core.rs`.

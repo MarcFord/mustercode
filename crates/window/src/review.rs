@@ -83,7 +83,10 @@ impl Review {
         });
         let events = vec![
             cx.subscribe_in(&diff, window, Self::on_diff),
-            cx.observe(&diff, |_, _, cx| cx.notify()),
+            cx.observe(&diff, |this, _, cx| {
+                this.draw_again = true;
+                cx.notify();
+            }),
             cx.subscribe_in(&message, window, |this, _, event, window, cx| match event {
                 InputEvent::PressEnter { secondary: true, .. } => this.commit(window, cx),
                 InputEvent::Change => cx.notify(),
@@ -443,7 +446,7 @@ impl Review {
             for (line, text) in file.source_lines() {
                 here.retain(|at| {
                     let found = line == position(&comments[*at]);
-                    self.placed[*at] |= found && quote_of(&text) == comments[*at].quote;
+                    self.placed[*at] |= found && quote_of(text) == comments[*at].quote;
                     !found
                 });
             }
@@ -615,19 +618,16 @@ impl Review {
             Against::Commit(id) => Some(format!("Commit {}", id.get(..8).unwrap_or(id))),
             _ => None,
         };
-        h_flex()
-            .flex_none()
-            .w_full()
-            .flex_wrap()
-            .p_1()
+        let tabs = h_flex()
             .gap_1()
-            .border_b_1()
-            .border_color(cx.theme().border)
             .child(choice("all", "All changes", Against::Base, Command::ShowAll))
             .child(choice("open", "Not staged", Against::NotStaged, Command::ShowNotStaged))
             .child(choice("staged", "Staged", Against::Staged, Command::ShowStaged))
             .child(button("history", "History", Command::History).ghost())
-            .children(commit.map(|text| div().px_2().text_sm().child(text)))
+            .child(div().flex_1().min_w_0().truncate().px_2().text_sm().children(commit))
+            .child(button("close-review", "✕", Command::CloseSide).ghost());
+        let state = h_flex()
+            .gap_1()
             .child(
                 h_flex()
                     .flex_1()
@@ -644,8 +644,16 @@ impl Review {
             })
             .when(ready, |row| {
                 row.child(button("land", format!("Merge into {base}"), Command::LandTask))
-            })
-            .child(button("close-review", "✕", Command::CloseSide).ghost())
+            });
+        v_flex()
+            .flex_none()
+            .w_full()
+            .p_1()
+            .gap_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(tabs)
+            .child(state)
     }
 
     fn merge_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -926,7 +934,10 @@ impl Review {
 impl Render for Review {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if std::mem::take(&mut self.draw_again) {
-            cx.on_next_frame(window, |_, _, cx| cx.notify());
+            let this = cx.weak_entity();
+            window.on_next_frame(move |_, cx| {
+                let _ = this.update(cx, |_, cx| cx.notify());
+            });
         }
         v_flex()
             // A comment is written inside the changes, where a letter must not

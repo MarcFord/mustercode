@@ -40,9 +40,6 @@ pub fn login_shell(_program: &str, _argument: &str) -> Option<Command> {
     None
 }
 
-/// Not known to help here.
-pub fn release_memory() {}
-
 pub fn default_shell() -> String {
     std::env::var("COMSPEC").unwrap_or("cmd.exe".into())
 }

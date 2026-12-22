@@ -179,6 +179,12 @@ The owner's guiding principle. `AGENTS.md` has the rules that follow from it.
 - **Engine.** We use the GPUI Fast variant of the window library. On the same
   machine it took 26 MB instead of 35 and opened in 240 ms instead of 295.
 
+- **Code colours.** Thirteen languages add 21 MB to the program on disk, and
+  nothing to the memory or the start until code is shown.
+- **Large changes.** Limiting a review to 1 MB of changes took the largest one
+  from 304 MB to 97 MB. Using one memory pool for all threads takes the window
+  back to 36 MB when it is closed, instead of 63 MB.
+
 **The window's budget (Proposed).** Measured with `scripts/measure-window.sh` on
 an i7-12700KF with an RTX 3060, at 1920x1080:
 
@@ -210,6 +216,25 @@ agents, its prompts, its diff, and optionally an issue and merge request.
 Default: when the task finishes, review all its changes against the base
 branch. Accept or reject by hunk, and send line comments back to the agent as
 one prompt. Projects can choose per-turn or live review instead.
+
+How it is built so far:
+
+- An agent gets a worktree and a branch, `mustercode/<task>`. Terminals and other
+  commands share the project's folder. Worktrees are in our state folder, not in
+  the project. They have only committed files, so `.env` and the like are missing.
+- The daemon runs the user's own git, so hooks, signing and settings apply.
+  Looking at changes never touches the user's index.
+- A review shows at most 1 MB of changes, cut between files, and says so.
+- The daemon keeps the comments and what was accepted. A changed part is not
+  accepted any more. A comment whose line changed is listed apart from the code.
+- A comment prompt is never sent to an agent that waits for an answer.
+- "Merge into" the base branch happens only if nothing new is there: the task is
+  updated first, so that conflicts are resolved in the task.
+- Closing a task never deletes unfinished work unless the user chooses that.
+- The editor saves by itself, and never over a change by someone else.
+
+Not built yet: the choice of per-turn or live review, and rejecting a part of a
+binary file, a rename or a change of file mode.
 
 ## Scope for the first public release (Proposed)
 
