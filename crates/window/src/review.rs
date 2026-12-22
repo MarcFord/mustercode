@@ -60,6 +60,8 @@ pub struct Review {
     rejected: Vec<String>,
     writing: Option<NewComment>,
     message: Entity<TextareaState>,
+    /// The changes know their width only after they have been drawn once.
+    draw_again: bool,
     diff: Entity<DiffState>,
     _events: Vec<Subscription>,
 }
@@ -99,6 +101,7 @@ impl Review {
             rejected: vec![],
             writing: None,
             message,
+            draw_again: false,
             diff,
             _events: events,
         };
@@ -167,6 +170,7 @@ impl Review {
             DiffFile::parse_conflicts(path.clone(), &text).ok()
         }));
         self.changes = Some(changes);
+        self.draw_again = true;
         self.diff.update(cx, |diff, cx| diff.set_files(files, cx));
         cx.notify();
     }
@@ -579,7 +583,7 @@ impl Review {
 
     fn view(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(changes) = &self.changes else {
-            return message("Loading…", cx).into_any_element();
+            return self.message("Loading…", cx).into_any_element();
         };
         if self.diff.read(cx).files().is_empty() {
             let text = match self.against {
@@ -588,7 +592,7 @@ impl Review {
                 _ if !changes.conflicts.is_empty() => "Open the files with conflicts to edit them.",
                 _ => "Nothing has changed.",
             };
-            return message(text, cx).into_any_element();
+            return self.message(text, cx).into_any_element();
         }
         let theme = cx.theme();
         let (accepted, current) = (theme.success.opacity(0.10), theme.selection.opacity(0.35));
@@ -648,6 +652,19 @@ impl Review {
                 let _ = on_click.update(cx, |this, cx| this.go_to_line(position, cx));
             })
             .into_any_element()
+    }
+
+    /// Has the focus in place of the changes, so that the keys keep working.
+    fn message(&self, text: &'static str, cx: &App) -> Div {
+        div()
+            .key_context("Diff")
+            .track_focus(&self.diff.focus_handle(cx))
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(cx.theme().muted_foreground)
+            .child(text)
     }
 
     /// A comment, or the place to write one.
@@ -785,7 +802,10 @@ impl Review {
 }
 
 impl Render for Review {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.draw_again) {
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+        }
         v_flex()
             // A comment is written inside the changes, where a letter must not
             // accept or reject one.
@@ -825,14 +845,4 @@ fn button(id: &'static str, label: impl Into<SharedString>, command: Command) ->
         Some(keys) => button.tooltip(keys),
         None => button,
     }
-}
-
-fn message(text: &'static str, cx: &App) -> Div {
-    div()
-        .size_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_color(cx.theme().muted_foreground)
-        .child(text)
 }

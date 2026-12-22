@@ -6,8 +6,8 @@ use std::{rc::Rc, sync::mpsc};
 
 use gpui_kit::{test::TestWindowExt as _, *};
 use mustercode_protocol::{
-    Agent, Ask, Call, Changes, Comment, Content, Event, Frame, Item, Kind, Leftover, Overview,
-    PastPrompt, PermissionOption, Request, Response, Review, Run as Cells, ServerMessage,
+    Against, Agent, Ask, Call, Changes, Comment, Content, Event, Frame, Item, Kind, Leftover,
+    Overview, PastPrompt, PermissionOption, Request, Response, Review, Run as Cells, ServerMessage,
     SessionId, SessionInfo, State, Style, Transcript, Unfinished, Worktree,
 };
 
@@ -502,4 +502,15 @@ fn a_task_with_unfinished_work_is_closed_only_as_chosen(cx: &mut TestAppContext)
         let expected = leftover.map(|leftover| Request::CloseTask { task: 1, leftover });
         assert_eq!(closing(&test), expected);
     }
+}
+
+#[gpui_kit::test]
+fn the_review_has_keys_when_nothing_has_changed(cx: &mut TestAppContext) {
+    let test = Test::new(three(), cx);
+    test.run(Command::Review, cx);
+    let asks = |request: &Request| matches!(request, Request::Changes { .. });
+    test.answer(asks, Response::Changes(Changes::default()), cx);
+    test.press("2", cx);
+    let request = Request::Changes { task: 1, against: Against::NotStaged };
+    assert!(test.asked().contains(&request));
 }
