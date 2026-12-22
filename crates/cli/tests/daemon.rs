@@ -414,3 +414,22 @@ fn files_are_private() {
         assert_eq!(mode(&daemon.path().join(name)), 0o600, "{name}");
     }
 }
+
+/// Prompts arrive while the agent gets ready, and just as its turn ends.
+#[test]
+fn a_prompt_is_noticed_at_any_moment() {
+    for wait in [0, 5, 20, 40, 70] {
+        let daemon = Daemon::new();
+        let agent = daemon.fake("agent");
+        daemon.run(&["new", "--acp", "--", &agent, "acp"]);
+        std::thread::sleep(Duration::from_millis(wait));
+        assert_eq!(daemon.run(&["prompt", "--wait", "1", "a"]), "needs-you", "first, {wait}");
+        let shown = daemon.run(&["read", "1"]);
+        let request = shown.split_once("? request ").unwrap().1.split_once(':').unwrap().0;
+        daemon.run(&["answer", "1", request, "yes"]);
+        std::thread::sleep(Duration::from_millis(wait));
+        daemon.run(&["prompt", "1", "b"]);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(daemon.info("1").state, State::NeedsYou, "second, {wait}");
+    }
+}

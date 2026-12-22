@@ -339,8 +339,14 @@ impl Acp {
     }
 
     fn answered(&self, message: &Value) -> Result<()> {
-        let call = message["id"].as_u64().and_then(|id| lock(&self.inner).calls.remove(&id));
-        let Some(call) = call else { return Ok(()) };
+        let Some(id) = message["id"].as_u64() else { return Ok(()) };
+        let Some(call) = lock(&self.inner).calls.get(&id).copied() else { return Ok(()) };
+        if call == Call::Prompt {
+            // Before the turn counts as over, or this could follow the
+            // "working" of a prompt that arrives now.
+            (self.notify)(AcpEvent::State(State::Done));
+        }
+        lock(&self.inner).calls.remove(&id);
         let error = message.get("error").filter(|error| !error.is_null());
         let result = &message["result"];
         match (call, error) {
@@ -377,7 +383,6 @@ impl Acp {
             }
             (Call::Prompt, _) => {
                 let next = lock(&self.inner).queued.pop_front();
-                (self.notify)(AcpEvent::State(State::Done));
                 if let Some(text) = next {
                     self.prompt(text)?;
                 }
@@ -397,15 +402,17 @@ impl Acp {
     }
 
     fn ready(&self, conversation: String, result: &Value) -> Result<()> {
+        (self.notify)(AcpEvent::Conversation(conversation.clone()));
+        self.mode(&result["modes"]["currentModeId"]);
+        // Prompts are queued until the conversation is set, so that "idle"
+        // cannot follow the "working" of one that arrives now.
+        (self.notify)(AcpEvent::State(State::Idle));
         let next = {
             let mut inner = lock(&self.inner);
             inner.replaying = false;
-            inner.conversation = Some(conversation.clone());
+            inner.conversation = Some(conversation);
             inner.queued.pop_front()
         };
-        (self.notify)(AcpEvent::Conversation(conversation));
-        self.mode(&result["modes"]["currentModeId"]);
-        (self.notify)(AcpEvent::State(State::Idle));
         next.map_or(Ok(()), |text| self.prompt(text))
     }
 
