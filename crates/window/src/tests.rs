@@ -522,3 +522,37 @@ fn the_review_has_keys_when_nothing_has_changed(cx: &mut TestAppContext) {
     let request = Request::Changes { task: 1, against: Against::NotStaged };
     assert!(test.asked().contains(&request));
 }
+
+#[gpui_kit::test]
+fn conflicts_are_resolved_with_the_keyboard(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("a.txt");
+    let conflict =
+        |ours, theirs| format!("<<<<<<< HEAD\n{ours}\n=======\n{theirs}\n>>>>>>> main\n");
+    let text = format!("top\n{}middle\n{}end\n", conflict("a", "b"), conflict("c", "d"));
+    std::fs::write(&file, &text).unwrap();
+    let mut known = three();
+    known.tasks[0].project = folder.path().into();
+    known.projects[0].path = folder.path().into();
+    let test = Test::new(known, cx);
+    test.run(Command::Review, cx);
+    let changes = Changes { merging: true, conflicts: vec!["a.txt".into()], ..Changes::default() };
+    let asks = |request: &Request| matches!(request, Request::Changes { .. });
+    test.answer(asks, Response::Changes(changes), cx);
+    test.press("t", cx);
+    // Nothing is written while one is open.
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    test.press("b", cx);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "top\nb\nmiddle\nc\nd\nend\n");
+    let stage = Request::Stage { task: 1, paths: vec!["a.txt".into()], staged: true };
+    let call = test.calls.try_iter().find(|call| call.request == stage).unwrap();
+    test.message(ServerMessage::Reply { id: call.id, result: Ok(Response::Done) }, cx);
+
+    // The merge needs no message of the user's.
+    let branch = Some("mine".to_owned());
+    let changes = Changes { merging: true, branch, patch: PATCH.into(), ..Changes::default() };
+    test.answer(asks, Response::Changes(changes), cx);
+    test.run(Command::Commit, cx);
+    let commit = Request::Commit { task: 1, message: "Merge into mine".into(), all: true };
+    assert!(test.asked().contains(&commit));
+}

@@ -1228,7 +1228,10 @@ impl Workspace {
             | Command::StageChange
             | Command::Commit
             | Command::UpdateTask
-            | Command::AbortMerge => self.in_review(command, window, cx),
+            | Command::AbortMerge
+            | Command::KeepOurs
+            | Command::KeepTheirs
+            | Command::KeepBoth => self.in_review(command, window, cx),
             Command::Copy => {
                 if let Some(pane) = pane {
                     pane.update(cx, |pane, cx| pane.copy(cx));

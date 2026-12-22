@@ -8,8 +8,8 @@ use gpui_kit::{
         ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         diff::{
-            Diff, DiffAnnotation, DiffDecoration, DiffEvent, DiffFile, DiffLinePosition,
-            DiffLineRange, DiffSide, DiffState,
+            Diff, DiffAnnotation, DiffConflictResolution, DiffDecoration, DiffEvent, DiffFile,
+            DiffLinePosition, DiffLineRange, DiffSide, DiffState,
         },
         h_flex,
         input::{Escape, InputEvent, Textarea, TextareaState},
@@ -169,9 +169,13 @@ impl Review {
             let text = small.then(|| std::fs::read_to_string(file).ok()).flatten()?;
             DiffFile::parse_conflicts(path.clone(), &text).ok()
         }));
+        let had_conflicts = self.changes.as_ref().is_some_and(|old| !old.conflicts.is_empty());
         self.changes = Some(changes);
         self.draw_again = true;
         self.diff.update(cx, |diff, cx| diff.set_files(files, cx));
+        if !had_conflicts {
+            self.go_to_conflict(cx);
+        }
         cx.notify();
     }
 
@@ -191,6 +195,33 @@ impl Review {
             DiffEvent::ConflictResolved(path, _) => self.resolve(path, cx),
             _ => {}
         }
+    }
+
+    /// The first one that still needs a choice, and the line it begins at.
+    fn conflict(&self, cx: &App) -> Option<(SharedString, usize, usize)> {
+        let diff = self.diff.read(cx);
+        diff.files().iter().find_map(|file| {
+            let path = file.path();
+            let open = |at: &usize| diff.conflict_resolution(path, *at).is_none();
+            let at = (0..file.conflicts().len()).find(open)?;
+            Some((path.clone(), at, file.conflicts()[at].lines().start))
+        })
+    }
+
+    fn go_to_conflict(&mut self, cx: &mut Context<Self>) {
+        if let Some((path, _, line)) = self.conflict(cx) {
+            let position = DiffLinePosition::new(path, DiffSide::Modified, line + 1);
+            self.diff.update(cx, |diff, cx| diff.scroll_to_line(position, cx));
+        }
+    }
+
+    fn keep(&mut self, side: DiffConflictResolution, cx: &mut Context<Self>) {
+        let Some((path, at, _)) = self.conflict(cx) else {
+            return cx.emit(ReviewEvent::Say("There is no conflict to resolve".into()));
+        };
+        self.diff.update(cx, |diff, cx| diff.resolve_conflict(&path, at, Some(side), cx));
+        self.resolve(&path, cx);
+        self.go_to_conflict(cx);
     }
 
     /// Writes a file once none of its conflicts is left.
@@ -431,8 +462,22 @@ impl Review {
         self.changes.as_ref().is_some_and(|changes| !changes.staged || changes.merging)
     }
 
+    /// A merge can be finished without writing a message.
+    fn merge_message(&self) -> Option<String> {
+        let changes =
+            self.changes.as_ref().filter(|now| now.merging && now.conflicts.is_empty())?;
+        let from = self.task.worktree.as_ref().map(|tree| format!(" {}", tree.base));
+        let into = changes.branch.as_ref().map(|branch| format!(" into {branch}"));
+        Some(format!("Merge{}{}", from.unwrap_or_default(), into.unwrap_or_default()))
+    }
+
     fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let message = self.message.read(cx).value().trim().to_owned();
+        let mut message = self.message.read(cx).value().trim().to_owned();
+        if message.is_empty()
+            && let Some(merge) = self.merge_message()
+        {
+            message = merge;
+        }
         if message.is_empty() {
             self.message.focus_handle(cx).focus(window, cx);
             return;
@@ -487,6 +532,9 @@ impl Review {
             Command::ShowStaged => self.set_against(Against::Staged, cx),
             Command::UpdateTask => self.change(Request::Update { task }, cx),
             Command::AbortMerge => self.change(Request::AbortMerge { task }, cx),
+            Command::KeepOurs => self.keep(DiffConflictResolution::Current, cx),
+            Command::KeepTheirs => self.keep(DiffConflictResolution::Incoming, cx),
+            Command::KeepBoth => self.keep(DiffConflictResolution::Both, cx),
             Command::LandTask => self.change(Request::Land { task }, cx),
             _ => {}
         }
@@ -777,8 +825,15 @@ impl Review {
         if comments == 0 && !commits {
             return None;
         }
-        let label = if self.commits_all() { "Commit all" } else { "Commit staged" };
-        let empty = self.message.read(cx).value().trim().is_empty();
+        let merge = self.merge_message().is_some();
+        let label = if merge {
+            "Finish the merge"
+        } else if self.commits_all() {
+            "Commit all"
+        } else {
+            "Commit staged"
+        };
+        let empty = self.message.read(cx).value().trim().is_empty() && !merge;
         let send = match comments {
             1 => "Send 1 comment".to_owned(),
             _ => format!("Send {comments} comments"),

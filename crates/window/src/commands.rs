@@ -50,6 +50,9 @@ pub enum Command {
     SwitchBranch,
     UpdateTask,
     AbortMerge,
+    KeepOurs,
+    KeepTheirs,
+    KeepBoth,
     LandTask,
     Copy,
     Paste,
@@ -119,6 +122,9 @@ pub const COMMANDS: &[Entry] = &[
     (Command::SwitchBranch, "Change this task's branch", "", ""),
     (Command::UpdateTask, "Update this task from its base branch", "", ""),
     (Command::AbortMerge, "Undo a merge that is not finished", "", ""),
+    (Command::KeepOurs, "Conflict: keep this branch's side", "", ""),
+    (Command::KeepTheirs, "Conflict: keep the other branch's side", "", ""),
+    (Command::KeepBoth, "Conflict: keep both sides", "", ""),
     (Command::LandTask, "Merge this task into its base branch", "", ""),
     (Command::Copy, "Copy", "cmd-c", "ctrl-shift-c"),
     (Command::Paste, "Paste", "cmd-v", "ctrl-shift-v"),
@@ -141,6 +147,9 @@ const REVIEW_KEYS: &[(Command, &str)] = &[
     (Command::ShowStaged, "3"),
     (Command::StageChange, "s"),
     (Command::History, "h"),
+    (Command::KeepOurs, "o"),
+    (Command::KeepTheirs, "t"),
+    (Command::KeepBoth, "b"),
 ];
 
 fn keys((command, _, mac, other): &Entry) -> Option<&'static str> {
