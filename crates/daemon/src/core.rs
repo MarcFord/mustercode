@@ -15,8 +15,9 @@ use std::{
 
 use anyhow::{Context as _, Result, bail};
 use mustercode_protocol::{
-    Agent, Ask, Content, DIR_VARIABLE, Frame, Kind, Overview, PastPrompt, Paths, Project, Report,
-    SESSION_VARIABLE, SessionId, SessionInfo, SessionSpec, State, TaskId, TaskInfo, TerminalSize,
+    Agent, Ask, Content, DIR_VARIABLE, Frame, Kind, Leftover, Overview, PastPrompt, Paths, Project,
+    Report, Review, SESSION_VARIABLE, SessionId, SessionInfo, SessionSpec, State, TaskId, TaskInfo,
+    TerminalSize,
 };
 
 use crate::{
@@ -24,6 +25,7 @@ use crate::{
     agents::{self, Restore},
     detect::{Detector, Reading},
     environment::{Environment, UserEnvironment},
+    git::{Git, slug},
     lock,
     notify::{self, Notification},
     platform, prompts,
@@ -366,7 +368,16 @@ impl Daemon {
         Ok((content, position))
     }
 
-    pub fn start(self: &Arc<Self>, spec: SessionSpec, size: TerminalSize) -> Result<SessionId> {
+    pub fn environment(&self) -> &Environment {
+        self.environment.get()
+    }
+
+    pub fn start(
+        self: &Arc<Self>,
+        mut spec: SessionSpec,
+        size: TerminalSize,
+        worktree: bool,
+    ) -> Result<SessionId> {
         if spec.command.is_empty() {
             bail!("no command was given");
         }
@@ -374,25 +385,78 @@ impl Daemon {
             bail!("{} is not a directory", spec.cwd.display());
         }
         check_size(size)?;
-        let id = {
+        if spec.task.is_none() {
+            // Someone who starts a program in a task's folder means that task.
+            let sessions = lock(&self.sessions);
+            let mut tasks = sessions.tasks.values();
+            let inside = |task: &&TaskInfo| {
+                task.worktree.as_ref().is_some_and(|tree| spec.cwd.starts_with(&tree.path))
+            };
+            spec.task = tasks.find(inside).map(|task| task.id);
+        }
+        let made = match spec.task {
+            None if worktree => self.new_worktree_task(&spec)?,
+            _ => None,
+        };
+        spec.task = spec.task.or(made);
+        let (id, task) = {
             let mut sessions = lock(&self.sessions);
             if let Some(task) = spec.task.filter(|task| !sessions.tasks.contains_key(task)) {
                 bail!("no task {task}");
             }
             let task = sessions.task_for(&spec);
+            spec.task = Some(task);
+            if let Some(task) = sessions.tasks.get(&task) {
+                spec.cwd = in_folder_of(task, &spec.cwd);
+            }
             sessions.last_id += 1;
             let id = sessions.last_id;
-            let spec = SessionSpec { task: Some(task), ..spec.clone() };
-            sessions.all.insert(id, Session::new(spec, task, size));
-            id
+            sessions.all.insert(id, Session::new(spec.clone(), task, size));
+            (id, task)
         };
         if let Err(error) = self.launch(id, spec.command, None) {
             lock(&self.sessions).remove(id);
+            // Nothing has run in it, so it holds nothing.
+            if made.is_some() && self.close_task(task, Leftover::Discard).is_err() {
+                crate::log(format_args!("could not remove a new worktree"));
+            }
             self.publish();
             return Err(error);
         }
         self.save();
         Ok(id)
+    }
+
+    /// A task with its own worktree. `None` where there is no repository.
+    fn new_worktree_task(&self, spec: &SessionSpec) -> Result<Option<TaskId>> {
+        let project = project_of(&spec.cwd);
+        if !project.join(".git").exists() {
+            return Ok(None);
+        }
+        let git = Git { dir: &project, environment: self.environment() };
+        if !git.has_commits() {
+            bail!("a worktree needs a first commit; make one, or share the project's folder");
+        }
+        let id = {
+            let mut sessions = lock(&self.sessions);
+            sessions.last_task += 1;
+            sessions.last_task
+        };
+        let folder = self.paths.worktrees.join(Project { path: project.clone() }.name());
+        std::fs::create_dir_all(&folder).context("could not make the worktree's folder")?;
+        let name = spec.name.as_deref().and_then(slug).unwrap_or_else(|| format!("task-{id}"));
+        let worktree = Some(git.add_worktree(&folder, &name)?);
+        let task = TaskInfo {
+            id,
+            name: spec.name.clone(),
+            worktree,
+            review: Review::default(),
+            project: project.clone(),
+        };
+        let mut sessions = lock(&self.sessions);
+        sessions.open_project(project);
+        sessions.tasks.insert(id, task);
+        Ok(Some(id))
     }
 
     pub fn restart(self: &Arc<Self>, id: SessionId) -> Result<()> {
@@ -702,13 +766,15 @@ impl Daemon {
     }
 
     pub fn prompt(&self, id: SessionId, text: String) -> Result<()> {
-        self.send_prompt(id, text.clone())?;
+        self.send_prompt(id, text)?;
+        self.with(id, |session| session.draft.clear())
+    }
+
+    fn remember_prompt(&self, id: SessionId, text: &str) {
         let project = {
-            let mut sessions = lock(&self.sessions);
-            let Some(session) = sessions.all.get_mut(&id) else { return Ok(()) };
-            session.draft.clear();
-            let task = session.task;
-            sessions.tasks.get(&task).map(|task| task.project.clone())
+            let sessions = lock(&self.sessions);
+            let task = sessions.all.get(&id).and_then(|session| sessions.tasks.get(&session.task));
+            task.map(|task| task.project.clone())
         };
         let _one_at_a_time = lock(&self.prompts);
         let added = project.map_or(Ok(()), |project| {
@@ -717,7 +783,6 @@ impl Daemon {
         if added.is_err() {
             crate::log(format_args!("could not add to the prompt history"));
         }
-        Ok(())
     }
 
     pub fn agents(&self) -> Vec<Agent> {
@@ -736,7 +801,14 @@ impl Daemon {
         self.with(id, |session| session.draft.clone())
     }
 
-    fn send_prompt(&self, id: SessionId, text: String) -> Result<()> {
+    /// Gives an agent a prompt, and adds it to the history.
+    pub fn send_prompt(&self, id: SessionId, text: String) -> Result<()> {
+        self.deliver(id, text.clone())?;
+        self.remember_prompt(id, &text);
+        Ok(())
+    }
+
+    fn deliver(&self, id: SessionId, text: String) -> Result<()> {
         if text.trim().is_empty() {
             bail!("the prompt is empty");
         }
@@ -822,11 +894,7 @@ impl Daemon {
     }
 
     pub fn close(&self, id: SessionId) -> Result<()> {
-        let session = lock(&self.sessions).remove(id);
-        let session = session.with_context(|| format!("no session {id}"))?;
-        self.save();
-        self.publish();
-        if let (Some(program), None) = (session.program, session.ended) {
+        if let Some(program) = self.forget(id)? {
             program.hang_up();
             std::thread::spawn(move || {
                 std::thread::sleep(GRACE);
@@ -838,25 +906,68 @@ impl Daemon {
         Ok(())
     }
 
-    pub fn rename_task(&self, id: TaskId, name: Option<String>) -> Result<()> {
-        let mut sessions = lock(&self.sessions);
-        sessions.tasks.get_mut(&id).with_context(|| format!("no task {id}"))?.name = name;
-        drop(sessions);
+    /// Removes a session, and returns its program if that still runs.
+    fn forget(&self, id: SessionId) -> Result<Option<Program>> {
+        let session = lock(&self.sessions).remove(id);
+        let session = session.with_context(|| format!("no session {id}"))?;
+        self.save();
+        self.publish();
+        Ok(session.program.filter(|_| session.ended.is_none()))
+    }
+
+    pub fn task(&self, id: TaskId) -> Result<TaskInfo> {
+        lock(&self.sessions).tasks.get(&id).cloned().with_context(|| format!("no task {id}"))
+    }
+
+    pub fn task_of(&self, session: SessionId) -> Result<TaskId> {
+        self.with(session, |session| session.task)
+    }
+
+    pub fn change_task(&self, id: TaskId, change: impl FnOnce(&mut TaskInfo)) -> Result<()> {
+        change(lock(&self.sessions).tasks.get_mut(&id).with_context(|| format!("no task {id}"))?);
         self.save();
         self.publish();
         Ok(())
     }
 
-    pub fn close_task(&self, id: TaskId) -> Result<()> {
+    pub fn rename_task(&self, id: TaskId, name: Option<String>) -> Result<()> {
+        self.change_task(id, |task| task.name = name)
+    }
+
+    pub fn close_task(&self, id: TaskId, leftover: Leftover) -> Result<()> {
+        let task = self.task(id)?;
+        let refuse = || {
+            let unfinished = self.unfinished(id)?;
+            if leftover == Leftover::Refuse && !unfinished.is_empty() {
+                bail!("the task has {unfinished}");
+            }
+            anyhow::Ok(())
+        };
+        refuse()?;
         let sessions: Vec<SessionId> = {
             let sessions = lock(&self.sessions);
             let part = sessions.all.iter().filter(|(_, session)| session.task == id);
             part.map(|(id, _)| *id).collect()
         };
-        if sessions.is_empty() {
-            bail!("no task {id}");
+        let mut programs = Vec::new();
+        for session in sessions {
+            programs.extend(self.forget(session)?);
         }
-        sessions.into_iter().try_for_each(|id| self.close(id))
+        if task.worktree.is_none() {
+            // Nothing has to wait until they have ended.
+            std::thread::spawn(move || end(&programs));
+            return Ok(());
+        }
+        end(&programs);
+        if leftover != Leftover::Keep {
+            // An agent can have worked until it ended.
+            refuse()?;
+            self.remove_worktree(&task)?;
+        }
+        lock(&self.sessions).tasks.remove(&id);
+        self.save();
+        self.publish();
+        Ok(())
     }
 
     pub fn open_project(&self, path: &Path) -> Result<()> {
@@ -893,12 +1004,7 @@ impl Daemon {
             let live = sessions.all.values().filter(|session| session.ended.is_none());
             live.filter_map(|session| session.program.clone()).collect()
         };
-        programs.iter().for_each(Program::hang_up);
-        let deadline = Instant::now() + GRACE;
-        while Instant::now() < deadline && programs.iter().any(Program::is_alive) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        programs.iter().for_each(Program::kill);
+        end(&programs);
     }
 
     fn save(&self) {
@@ -939,7 +1045,8 @@ impl Sessions {
         self.open_project(project.clone());
         self.last_task += 1;
         let id = self.last_task;
-        self.tasks.insert(id, TaskInfo { id, project, name: None });
+        let task = TaskInfo { id, project, name: None, worktree: None, review: Review::default() };
+        self.tasks.insert(id, task);
         id
     }
 
@@ -949,14 +1056,41 @@ impl Sessions {
         }
     }
 
-    /// A task ends with its last session.
+    /// A task ends with its last session, unless it has files of its own.
     fn remove(&mut self, id: SessionId) -> Option<Session> {
         let session = self.all.remove(&id)?;
-        if self.all.values().all(|other| other.task != session.task) {
+        let own = |task: &TaskInfo| task.worktree.is_some();
+        if self.all.values().all(|other| other.task != session.task)
+            && !self.tasks.get(&session.task).is_some_and(own)
+        {
             self.tasks.remove(&session.task);
         }
         Some(session)
     }
+}
+
+/// The same directory in the task's worktree, if it has one.
+fn in_folder_of(task: &TaskInfo, directory: &Path) -> PathBuf {
+    let Some(worktree) = &task.worktree else { return directory.to_owned() };
+    if directory.starts_with(&worktree.path) {
+        return directory.to_owned();
+    }
+    match directory.strip_prefix(&task.project) {
+        // It can be one that is not in the repository.
+        Ok(inside) => Some(worktree.path.join(inside)).filter(|path| path.is_dir()),
+        Err(_) => return directory.to_owned(),
+    }
+    .unwrap_or_else(|| worktree.path.clone())
+}
+
+/// Ends programs and waits for that.
+fn end(programs: &[Program]) {
+    programs.iter().for_each(Program::hang_up);
+    let deadline = Instant::now() + GRACE;
+    while Instant::now() < deadline && programs.iter().any(Program::is_alive) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    programs.iter().for_each(Program::kill);
 }
 
 /// The repository that a directory is in, or the directory itself.

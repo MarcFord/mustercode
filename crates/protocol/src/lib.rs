@@ -6,20 +6,22 @@
 mod client;
 mod content;
 mod files;
+mod review;
 mod system;
 mod transport;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub use client::*;
 pub use content::*;
 pub use files::*;
+pub use review::*;
 use serde::{Deserialize, Serialize};
 pub use system::*;
 pub use transport::*;
 
 /// Raised whenever a message changes in a way older peers cannot read.
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 3;
 
 /// Set in the environment of every program the daemon starts.
 pub const SESSION_VARIABLE: &str = "MUSTERCODE_SESSION";
@@ -48,6 +50,9 @@ pub enum Request {
     Start {
         spec: SessionSpec,
         size: TerminalSize,
+        /// Gives a new task a worktree of its own, if it is in a repository.
+        #[serde(default)]
+        worktree: bool,
     },
     /// Sends the session's content now and whenever it changes.
     Attach {
@@ -106,9 +111,70 @@ pub enum Request {
         task: TaskId,
         name: Option<String>,
     },
-    /// Closes all of the task's sessions.
+    /// Closes all of the task's sessions, and removes its worktree.
     CloseTask {
         task: TaskId,
+        leftover: Leftover,
+    },
+    /// What closing the task would lose.
+    Unfinished {
+        task: TaskId,
+    },
+    Changes {
+        task: TaskId,
+        against: Against,
+    },
+    /// Applies a part of a patch to the task's files, or to what is staged.
+    Apply {
+        task: TaskId,
+        patch: String,
+        staged: bool,
+        reverse: bool,
+    },
+    /// Stages files, or takes them back. Without paths, all of them.
+    Stage {
+        task: TaskId,
+        paths: Vec<String>,
+        staged: bool,
+    },
+    Commit {
+        task: TaskId,
+        message: String,
+        /// Everything that has changed, not only what is staged.
+        all: bool,
+    },
+    Log {
+        task: TaskId,
+        limit: usize,
+    },
+    Branches {
+        task: TaskId,
+    },
+    /// Renames the branch of a task that has a worktree.
+    SwitchBranch {
+        task: TaskId,
+        branch: String,
+        create: bool,
+    },
+    /// Merges what is new in the base into the task's branch.
+    Update {
+        task: TaskId,
+    },
+    AbortMerge {
+        task: TaskId,
+    },
+    /// Moves the base to the task's branch, if nothing has to be merged.
+    Land {
+        task: TaskId,
+    },
+    SetReview {
+        task: TaskId,
+        review: Review,
+    },
+    /// Gives the review's comments to an agent of the task.
+    SendComments {
+        task: TaskId,
+        session: SessionId,
     },
     /// Lists a directory as a project, even while nothing runs in it.
     OpenProject {
@@ -151,6 +217,27 @@ pub enum Request {
 }
 
 impl Request {
+    /// Whether it can take long. Then others are answered in the meantime.
+    pub fn is_slow(&self) -> bool {
+        matches!(
+            self,
+            Self::Start { .. }
+                | Self::CloseTask { .. }
+                | Self::Unfinished { .. }
+                | Self::Changes { .. }
+                | Self::Apply { .. }
+                | Self::Stage { .. }
+                | Self::Commit { .. }
+                | Self::Log { .. }
+                | Self::Branches { .. }
+                | Self::SwitchBranch { .. }
+                | Self::Update { .. }
+                | Self::AbortMerge { .. }
+                | Self::Land { .. }
+                | Self::SendComments { .. }
+        )
+    }
+
     /// Whether this only looks. Programs inside a session may do nothing else,
     /// apart from reporting their own state.
     pub fn observes(&self) -> bool {
@@ -182,6 +269,10 @@ pub enum Response {
     Prompts(Vec<PastPrompt>),
     Agents(Vec<Agent>),
     Started { session: SessionId },
+    Unfinished(Unfinished),
+    Changes(Changes),
+    Log(Vec<Commit>),
+    Branches(Vec<String>),
     Content(Content),
 }
 
@@ -240,6 +331,18 @@ pub struct TaskInfo {
     pub project: PathBuf,
     /// Chosen by the user.
     pub name: Option<String>,
+    /// Without one, it shares the project's own folder.
+    #[serde(default)]
+    pub worktree: Option<Worktree>,
+    #[serde(default)]
+    pub review: Review,
+}
+
+impl TaskInfo {
+    /// Where its files are.
+    pub fn folder(&self) -> &Path {
+        self.worktree.as_ref().map_or(&self.project, |worktree| &worktree.path)
+    }
 }
 
 /// A program to start a session with.

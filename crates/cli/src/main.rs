@@ -12,8 +12,9 @@ use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand};
 use mustercode_daemon::{agents, environment, platform};
 use mustercode_protocol::{
-    Client, Content, Event, Item, Kind, Outcome, Overview, Request, Response, Screen, SessionId,
-    SessionInfo, SessionSpec, State, TerminalSize, Transcript, own_session,
+    Against, Client, Content, Event, Item, Kind, Leftover, Outcome, Overview, Request, Response,
+    Screen, SessionId, SessionInfo, SessionSpec, State, TaskId, TerminalSize, Transcript,
+    own_session,
 };
 
 /// Run and watch many coding agents. Without a command, lists the sessions.
@@ -53,6 +54,12 @@ enum Command {
         /// Add it to the task of this session, instead of starting a new task
         #[arg(long, value_name = "SESSION")]
         with: Option<String>,
+        /// Give it a git worktree of its own [default for agents]
+        #[arg(long, conflicts_with_all = ["here", "with"])]
+        worktree: bool,
+        /// Let it work in this folder, not in a worktree of its own
+        #[arg(long)]
+        here: bool,
         /// Do not attach
         #[arg(long, short)]
         detach: bool,
@@ -102,6 +109,35 @@ enum Command {
     Restart { session: String },
     /// End a session's program and forget the session
     Close { session: String },
+    /// List the tasks and where their files are
+    Tasks,
+    /// Print what a task has changed
+    Diff {
+        task: TaskId,
+        /// Only what is staged
+        #[arg(long)]
+        staged: bool,
+    },
+    /// Commit everything that a task has changed
+    Commit {
+        task: TaskId,
+        #[arg(long, short)]
+        message: String,
+    },
+    /// Merge what is new in the base branch into a task's branch
+    Update { task: TaskId },
+    /// Move the base branch to a task's branch
+    Land { task: TaskId },
+    /// Close a task and remove its worktree
+    Finish {
+        task: TaskId,
+        /// Leave its worktree and branch where they are
+        #[arg(long, conflicts_with = "discard")]
+        keep: bool,
+        /// Remove them, even with work that is not committed or merged
+        #[arg(long)]
+        discard: bool,
+    },
     #[command(name = agents::HOOK_COMMAND, hide = true)]
     Hook,
     #[command(name = environment::PRINT_COMMAND, hide = true)]
@@ -133,7 +169,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Command::New { acp, name, cwd, with, detach, command } => {
+        Command::New { acp, name, cwd, with, worktree, here, detach, command } => {
             let cwd = std::path::absolute(cwd.unwrap_or(std::env::current_dir()?))?;
             let command = match command.is_empty() {
                 true if acp => bail!("give the agent's command"),
@@ -147,9 +183,12 @@ fn main() -> Result<()> {
             };
             let kind = if acp { Kind::Acp } else { Kind::Terminal };
             let task = with.map(|other| find(&other)).transpose()?.map(|(_, info)| info.task);
+            let agent = acp || agents::identify(&command).is_some();
+            let worktree = worktree || (agent && !here);
             let mut client = Client::connect_or_start(&std::env::current_exe()?)?;
             let spec = SessionSpec { kind, command, cwd, name, task };
-            let Response::Started { session } = client.call(Request::Start { spec, size })? else {
+            let start = Request::Start { spec, size, worktree };
+            let Response::Started { session } = client.call(start)? else {
                 bail!("unexpected answer");
             };
             if attach {
@@ -234,6 +273,54 @@ fn main() -> Result<()> {
         }
         Command::Restart { session } => act(&session, |session| Request::Restart { session }),
         Command::Close { session } => act(&session, |session| Request::Close { session }),
+        Command::Tasks => {
+            let mut client = Client::connect()?.context("the daemon is not running")?;
+            for task in overview(&mut client)?.tasks {
+                let branch = task.worktree.as_ref().map_or("shared", |tree| &tree.branch);
+                let name = task.name.as_deref().unwrap_or("-");
+                let folder = task.folder().to_string_lossy();
+                println!("{:>3}  {}  {}  {}", task.id, safe(name), safe(branch), safe(&folder));
+            }
+            Ok(())
+        }
+        Command::Diff { task, staged } => {
+            let against = if staged { Against::Staged } else { Against::Base };
+            let Response::Changes(changes) = ask(Request::Changes { task, against })? else {
+                bail!("unexpected answer");
+            };
+            for path in &changes.conflicts {
+                println!("conflict: {}", safe(path));
+            }
+            print!("{}", safe(&changes.patch));
+            if changes.cut {
+                bail!("the rest was too long to show");
+            }
+            Ok(())
+        }
+        Command::Commit { task, message } => {
+            ask(Request::Commit { task, message, all: true }).map(drop)
+        }
+        Command::Update { task } => {
+            ask(Request::Update { task })?;
+            let against = Against::Staged;
+            match ask(Request::Changes { task, against })? {
+                Response::Changes(changes) if !changes.conflicts.is_empty() => {
+                    bail!("resolve the conflicts in {}", safe(&changes.conflicts.join(", ")))
+                }
+                _ => Ok(()),
+            }
+        }
+        Command::Land { task } => ask(Request::Land { task }).map(drop),
+        Command::Finish { task, keep, discard } => {
+            let leftover = match (keep, discard) {
+                (true, _) => Leftover::Keep,
+                (_, true) => Leftover::Discard,
+                _ => Leftover::Refuse,
+            };
+            ask(Request::CloseTask { task, leftover })
+                .context("not closed; --keep leaves its files, and --discard removes them")
+                .map(drop)
+        }
         Command::Hook => {
             // An agent must never fail or wait because of us.
             let _ = hook();
@@ -290,6 +377,10 @@ fn show(client: Client, session: SessionId) -> Result<()> {
     let reason = attach::attach(client, session)?;
     println!("[{reason}: session {session}]");
     Ok(())
+}
+
+fn ask(request: Request) -> Result<Response> {
+    Client::connect()?.context("the daemon is not running")?.call(request)
 }
 
 fn act(session: &str, request: impl FnOnce(SessionId) -> Request) -> Result<()> {

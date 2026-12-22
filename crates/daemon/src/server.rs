@@ -139,6 +139,17 @@ impl Client {
         self.wake.notify_one();
     }
 
+    /// Returns how many answers wait to be sent.
+    fn reply(&self, id: u64, result: Result<Response>) -> usize {
+        let result = result.map_err(|error| format!("{error:#}"));
+        let mut waiting = 0;
+        self.update(|pending| {
+            pending.replies.push_back(ServerMessage::Reply { id, result });
+            waiting = pending.replies.len();
+        });
+        waiting
+    }
+
     /// Waits until there is something to send. `None` once the client is gone.
     fn next(&self) -> Option<Work> {
         let idle = |pending: &mut Pending| {
@@ -221,7 +232,7 @@ fn write(daemon: &Daemon, client: &Client, stream: &Stream) -> Result<()> {
     Ok(())
 }
 
-fn read(daemon: &Arc<Daemon>, client: &Client, stream: &Stream) -> Result<()> {
+fn read(daemon: &Arc<Daemon>, client: &Arc<Client>, stream: &Stream) -> Result<()> {
     let mut input = BufReader::new(stream);
     let mut greeted = false;
     let mut caller = None;
@@ -247,15 +258,17 @@ fn read(daemon: &Arc<Daemon>, client: &Client, stream: &Stream) -> Result<()> {
                 handle(daemon, client, None, id, request)
             }
             _ if !greeted => bail!("the first message was not a greeting"),
+            _ if request.is_slow() => {
+                let (daemon, client) = (daemon.clone(), client.clone());
+                std::thread::spawn(move || {
+                    let result = handle(&daemon, &client, caller, id, request);
+                    client.reply(id, result);
+                });
+                continue;
+            }
             _ => handle(daemon, client, caller, id, request),
         };
-        let result = result.map_err(|error| format!("{error:#}"));
-        let mut waiting = 0;
-        client.update(|pending| {
-            pending.replies.push_back(ServerMessage::Reply { id, result });
-            waiting = pending.replies.len();
-        });
-        if waiting > MAX_REPLIES {
+        if client.reply(id, result) > MAX_REPLIES {
             bail!("the client does not read its answers");
         }
     }
@@ -284,8 +297,8 @@ fn handle(
             client.update(|pending| pending.watching = true);
             return Ok(Response::Overview(daemon.overview()));
         }
-        Request::Start { spec, size } => {
-            return Ok(Response::Started { session: daemon.start(spec, size)? });
+        Request::Start { spec, size, worktree } => {
+            return Ok(Response::Started { session: daemon.start(spec, size, worktree)? });
         }
         Request::Read { session } => {
             return Ok(Response::Content(daemon.content(session, Position::default())?.0));
@@ -312,7 +325,26 @@ fn handle(
         Request::Report { session, report } => daemon.report(session, report)?,
         Request::Rename { session, name } => daemon.rename(session, name)?,
         Request::RenameTask { task, name } => daemon.rename_task(task, name)?,
-        Request::CloseTask { task } => daemon.close_task(task)?,
+        Request::CloseTask { task, leftover } => daemon.close_task(task, leftover)?,
+        Request::Unfinished { task } => return Ok(Response::Unfinished(daemon.unfinished(task)?)),
+        Request::Changes { task, against } => {
+            return Ok(Response::Changes(daemon.changes(task, &against)?));
+        }
+        Request::Apply { task, patch, staged, reverse } => {
+            daemon.apply(task, &patch, staged, reverse)?;
+        }
+        Request::Stage { task, paths, staged } => daemon.stage(task, &paths, staged)?,
+        Request::Commit { task, message, all } => daemon.commit(task, &message, all)?,
+        Request::Log { task, limit } => return Ok(Response::Log(daemon.log(task, limit)?)),
+        Request::Branches { task } => return Ok(Response::Branches(daemon.branches(task)?)),
+        Request::SwitchBranch { task, branch, create } => {
+            daemon.switch_branch(task, &branch, create)?;
+        }
+        Request::Update { task } => daemon.update_task(task)?,
+        Request::AbortMerge { task } => daemon.abort_merge(task)?,
+        Request::Land { task } => daemon.land(task)?,
+        Request::SetReview { task, review } => daemon.set_review(task, review)?,
+        Request::SendComments { task, session } => daemon.send_comments(task, session)?,
         Request::OpenProject { path } => daemon.open_project(&path)?,
         Request::CloseProject { path } => daemon.close_project(&path)?,
         Request::Look { session } => {

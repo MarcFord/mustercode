@@ -14,13 +14,16 @@ pub struct Paths {
     pub state: PathBuf,
     /// Written by the user.
     pub config: PathBuf,
+    /// The tasks' copies of their repositories. Many build tools do not work
+    /// in a folder with a space in its path, so it avoids one where it can.
+    pub worktrees: PathBuf,
 }
 
 impl Paths {
     pub fn find() -> Result<Self> {
         if let Some(dir) = std::env::var_os(DIR_VARIABLE) {
             let dir = PathBuf::from(dir);
-            return Ok(Self { state: dir.clone(), config: dir });
+            return Ok(Self { worktrees: dir.join("worktrees"), state: dir.clone(), config: dir });
         }
         default_paths().context("could not find the home directory")
     }

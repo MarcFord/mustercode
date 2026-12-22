@@ -9,8 +9,8 @@ use std::{
 };
 
 use mustercode_protocol::{
-    Call, Content, DIR_VARIABLE, Overview, PROTOCOL, Request, Response, SESSION_VARIABLE,
-    ServerMessage, SessionInfo, State, connect, receive, send,
+    Against, Call, Changes, Comment, Content, DIR_VARIABLE, Leftover, Overview, PROTOCOL, Request,
+    Response, Review, SESSION_VARIABLE, ServerMessage, SessionInfo, State, connect, receive, send,
 };
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -100,6 +100,36 @@ impl Daemon {
         Self { dir: tempfile::Builder::new().prefix("mc").tempdir_in(base).unwrap() }.quiet()
     }
 
+    /// A repository with one commit.
+    fn repository(&self) -> PathBuf {
+        let path = self.path().join("project");
+        let settings = "[user]\nname = a\nemail = a@example.com\n[core]\nautocrlf = false\n";
+        std::fs::write(self.path().join("gitconfig"), settings).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("a.txt"), "one\ntwo\n").unwrap();
+        self.git(&path, &["init", "--quiet", "--initial-branch=main"]);
+        self.git(&path, &["add", "."]);
+        self.git(&path, &["commit", "--quiet", "--message=first"]);
+        path
+    }
+
+    fn git(&self, path: &Path, arguments: &[&str]) -> String {
+        let mut command = Command::new("git");
+        command.arg("-C").arg(path).args(arguments);
+        command.env("GIT_CONFIG_GLOBAL", self.path().join("gitconfig"));
+        let output = finish(command, arguments);
+        assert!(output.status.success(), "{arguments:?}: {}", text(&output.stderr));
+        text(&output.stdout)
+    }
+
+    fn changes(&self, task: u64) -> Changes {
+        let request = Request::Changes { task, against: Against::Base };
+        match self.ask(&mut self.client(), request) {
+            Response::Changes(changes) => changes,
+            other => panic!("{other:?}"),
+        }
+    }
+
     fn path(&self) -> &Path {
         self.dir.path()
     }
@@ -108,6 +138,8 @@ impl Daemon {
         let mut command = Command::new(env!("CARGO_BIN_EXE_mustercode"));
         command.args(arguments).current_dir(self.path()).env(DIR_VARIABLE, self.path());
         command.env_remove(SESSION_VARIABLE).stdin(Stdio::null());
+        // Without the developer's settings for git.
+        command.env("GIT_CONFIG_GLOBAL", self.path().join("gitconfig"));
         // Not the developer's own shell, which can be slow and noisy.
         if cfg!(unix) {
             command.env("SHELL", "/bin/sh");
@@ -169,7 +201,6 @@ impl Daemon {
 
     /// Ends the daemon without giving it a chance to save or clean up.
     fn crash(&self) {
-        let Content::Frame(_) = self.read_json("1") else { panic!("session 1 is a terminal") };
         let pid = self.pid().to_string();
         let killed = match cfg!(windows) {
             true => Command::new("taskkill").args(["/F", "/PID", &pid]).output(),
@@ -276,6 +307,7 @@ fn sessions_come_back_after_a_crash() {
     let agent = daemon.fake("agent");
     daemon.run(&["new", "--acp", "--", &agent, "acp"]);
     daemon.until_state("4", State::Idle);
+    assert!(matches!(daemon.read_json("1"), Content::Frame(_)));
     let log = daemon.path().join("log");
     daemon.until("the command to run", || log.exists().then_some(()));
 
@@ -500,7 +532,7 @@ fn sessions_belong_to_tasks_and_projects() {
 
     // A task ends with its last session. The project stays until it is closed.
     let mut client = daemon.client();
-    daemon.ask(&mut client, Request::CloseTask { task: 1 });
+    daemon.ask(&mut client, Request::CloseTask { task: 1, leftover: Leftover::Refuse });
     let overview = daemon.overview();
     assert_eq!((overview.tasks.len(), overview.projects.len()), (1, 2));
     let path = overview.projects[0].path.clone();
@@ -552,4 +584,108 @@ fn the_user_is_told_unless_they_are_looking() {
     daemon.until_state("1", State::Idle);
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(told(), before);
+}
+
+#[test]
+fn an_agent_works_in_its_own_worktree_until_its_work_has_landed() {
+    let daemon = Daemon::new();
+    let project = daemon.repository();
+    let claude = daemon.fake("claude");
+    let cwd = project.to_str().unwrap();
+    let id = daemon.run(&["new", "--name", "Fix it", "--cwd", cwd, "--", &claude]);
+    let task = daemon.overview().tasks.remove(0);
+    let tree = task.worktree.clone().unwrap();
+    assert_eq!((tree.branch.as_str(), tree.base.as_str()), ("mustercode/fix-it", "main"));
+    assert_eq!(task.project, project);
+    assert_eq!(daemon.info(&id).cwd, tree.path);
+    // What is added to the task works there too, and shells do not get their own.
+    let with = daemon.run(&["new", "--with", &id, "--cwd", cwd, "--", shell()]);
+    assert_eq!(daemon.info(&with).cwd, tree.path);
+    let other = daemon.run(&["new", "--cwd", cwd, "--", shell()]);
+    assert_eq!(daemon.info(&other).cwd, project);
+    let inside = daemon.run(&["new", "--cwd", tree.path.to_str().unwrap(), "--", &claude]);
+    assert_eq!(daemon.info(&inside).task, task.id);
+
+    std::fs::write(tree.path.join("a.txt"), "one\n2\n").unwrap();
+    assert!(daemon.run(&["diff", "1"]).contains("+2"));
+    assert_eq!(std::fs::read_to_string(project.join("a.txt")).unwrap(), "one\ntwo\n");
+    let refused = daemon.refused(&["finish", "1"]);
+    assert!(refused.contains("1 changed file not committed"), "{refused}");
+    assert_eq!(daemon.list().len(), 4);
+
+    daemon.run(&["commit", "1", "-m", "Use a number"]);
+    assert!(daemon.refused(&["finish", "1"]).contains("1 commit not merged"));
+    // The task outlives its sessions, and the daemon.
+    for session in [&id, &with, &inside] {
+        daemon.run(&["close", session]);
+    }
+    daemon.run(&["daemon", "stop"]);
+    daemon.run(&["daemon", "start"]);
+    assert!(daemon.overview().tasks.contains(&task));
+    daemon.run(&["land", "1"]);
+    assert_eq!(std::fs::read_to_string(project.join("a.txt")).unwrap(), "one\n2\n");
+    daemon.run(&["finish", "1"]);
+    assert!(!tree.path.exists());
+    assert_eq!(daemon.git(&project, &["branch", "--format=%(refname:short)"]), "main");
+    assert!(daemon.overview().tasks.iter().all(|other| other.id != task.id));
+}
+
+#[test]
+fn unfinished_work_is_kept_or_removed_only_when_asked() {
+    let daemon = Daemon::new();
+    let project = daemon.repository();
+    let start = |name: &str| {
+        let cwd = project.to_str().unwrap();
+        daemon.run(&["new", "--worktree", "--name", name, "--cwd", cwd, "--", shell()]);
+        let tree = daemon.overview().tasks.pop().unwrap().worktree.unwrap();
+        std::fs::write(tree.path.join("new"), "x\n").unwrap();
+        tree
+    };
+    let (kept, gone) = (start("keep"), start("lose"));
+    daemon.run(&["finish", "1", "--keep"]);
+    assert!(kept.path.join("new").exists());
+    daemon.run(&["finish", "2", "--discard"]);
+    assert!(!gone.path.exists());
+    assert_eq!(daemon.overview().tasks, []);
+    let branches = daemon.git(&project, &["branch", "--format=%(refname:short)"]);
+    assert_eq!(branches.lines().collect::<Vec<_>>(), ["main", "mustercode/keep"]);
+
+    // A program that cannot start leaves nothing behind.
+    let cwd = project.to_str().unwrap();
+    daemon.refused(&["new", "--worktree", "--name", "bad", "--cwd", cwd, "--", "no-such-program"]);
+    assert_eq!(daemon.overview().tasks, []);
+    assert!(!daemon.git(&project, &["branch"]).contains("bad"));
+}
+
+#[test]
+fn comments_go_to_the_agent_as_one_prompt() {
+    let daemon = Daemon::new();
+    let project = daemon.repository();
+    let agent = daemon.fake("agent");
+    daemon.run(&["new", "--acp", "--cwd", project.to_str().unwrap(), "--", &agent, "acp"]);
+    daemon.until_state("1", State::Idle);
+    let tree = daemon.overview().tasks[0].worktree.clone().unwrap();
+    std::fs::write(tree.path.join("a.txt"), "one\n2\n").unwrap();
+    assert!(daemon.changes(1).patch.contains("+2"));
+    let comment = Comment {
+        path: "a.txt".into(),
+        line: 2,
+        old: false,
+        quote: "2".into(),
+        text: "Spell it out".into(),
+    };
+    let review = Review { comments: vec![comment], accepted: vec![7] };
+    let mut client = daemon.client();
+    daemon.ask(&mut client, Request::SetReview { task: 1, review: review.clone() });
+    // It survives a crash.
+    daemon.crash();
+    daemon.run(&["daemon", "start"]);
+    assert_eq!(daemon.overview().tasks[0].review, review);
+    daemon.until_state("1", State::Idle);
+    let mut client = daemon.client();
+    daemon.ask(&mut client, Request::SendComments { task: 1, session: 1 });
+    daemon.until_shows("1", "Spell it out");
+    assert!(daemon.run(&["history", "--all"]).contains("`a.txt`, line 2\n   > 2\n   Spell it"));
+    let left = daemon.overview().tasks[0].review.clone();
+    assert_eq!((left.comments, left.accepted), (vec![], vec![7]));
 }

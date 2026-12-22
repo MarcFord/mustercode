@@ -19,11 +19,12 @@ pub fn default_paths() -> Option<Paths> {
     let config = from("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config")).join("mustercode");
     if cfg!(target_os = "macos") {
         let state = home.join("Library/Application Support/Mustercode");
-        return Some(Paths { state, config });
+        let worktrees = home.join(".local/state/mustercode/worktrees");
+        return Some(Paths { state, config, worktrees });
     }
     let state = from("XDG_STATE_HOME").unwrap_or_else(|| home.join(".local/state"));
     let state = state.join("mustercode");
-    Some(Paths { state, config })
+    Some(Paths { worktrees: state.join("worktrees"), state, config })
 }
 
 pub fn private_dir(path: &Path) -> io::Result<()> {

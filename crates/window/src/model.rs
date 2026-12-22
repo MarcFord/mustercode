@@ -170,7 +170,13 @@ pub mod tests {
         tasks.sort_unstable();
         tasks.dedup();
         let project = |id: TaskId| if id < 10 { "/a" } else { "/b" };
-        let task = |id: TaskId| TaskInfo { id, project: project(id).into(), name: None };
+        let task = |id: TaskId| TaskInfo {
+            id,
+            project: project(id).into(),
+            name: None,
+            worktree: None,
+            review: Default::default(),
+        };
         Overview {
             projects: vec![Project { path: "/b".into() }, Project { path: "/a".into() }],
             tasks: tasks.into_iter().map(task).collect(),

@@ -1,0 +1,640 @@
+//! Runs the user's own `git`, so that their settings and hooks apply.
+//!
+//! Its messages can quote files, so they go to the client and never to the log.
+
+use std::{
+    io::{Read as _, Write as _},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use anyhow::{Context as _, Result, bail};
+use mustercode_protocol::{Against, Changes, Commit, Unfinished, Worktree};
+
+use crate::{environment::Environment, platform};
+
+/// More than this is not reviewed by hand, and would only cost memory.
+const MAX_PATCH: u64 = 4 * 1024 * 1024;
+const MAX_ERROR: usize = 2000;
+/// They would make git work on another repository.
+const REMOVED: &[&str] = &["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX"];
+
+/// A repository, or one of its worktrees.
+#[derive(Clone, Copy)]
+pub struct Git<'a> {
+    pub dir: &'a Path,
+    pub environment: &'a Environment,
+}
+
+struct Answer {
+    ok: bool,
+    output: Vec<u8>,
+    cut: bool,
+    error: String,
+}
+
+/// Lists new files as changed without changing the user's index.
+struct TemporaryIndex(PathBuf);
+
+impl Drop for TemporaryIndex {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+impl Git<'_> {
+    fn ask(&self, index: Option<&Path>, arguments: &[&str], input: &str) -> Result<Answer> {
+        let mut command = Command::new("git");
+        platform::own_group(&mut command);
+        command.envs(self.environment);
+        for name in REMOVED {
+            command.env_remove(name);
+        }
+        // Nobody can answer a question here.
+        command.env("GIT_TERMINAL_PROMPT", "0").env("GIT_EDITOR", "true");
+        command.env("GIT_OPTIONAL_LOCKS", "0").env("LC_ALL", "C");
+        if let Some(index) = index {
+            command.env("GIT_INDEX_FILE", index);
+        }
+        command.arg("-C").arg(self.dir).args(["-c", "core.quotePath=false"]).args(arguments);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().context("could not run git")?;
+        let (stdin, stdout, stderr) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take());
+        let mut output = Vec::new();
+        let mut error = Vec::new();
+        std::thread::scope(|scope| {
+            // It fails when git does not read it all, which its status tells.
+            scope.spawn(|| stdin.map(|mut stdin| stdin.write_all(input.as_bytes())));
+            scope.spawn(|| stderr.map(|mut stderr| stderr.read_to_end(&mut error)));
+            if let Some(stdout) = stdout {
+                let _ = stdout.take(MAX_PATCH + 1).read_to_end(&mut output);
+            }
+        });
+        let cut = output.len() as u64 > MAX_PATCH;
+        let ok = child.wait()?.success() || cut;
+        let error = String::from_utf8_lossy(&error).trim().chars().take(MAX_ERROR).collect();
+        Ok(Answer { ok, output, cut, error })
+    }
+
+    fn succeeds(&self, arguments: &[&str]) -> Result<bool> {
+        Ok(self.ask(None, arguments, "")?.ok)
+    }
+
+    fn with_input(&self, arguments: &[&str], input: &str) -> Result<String> {
+        let answer = self.ask(None, arguments, input)?;
+        if !answer.ok {
+            let output = String::from_utf8_lossy(&answer.output);
+            let reason = [answer.error.as_str(), output.trim(), "git failed"];
+            bail!("{}", reason.into_iter().find(|text| !text.is_empty()).unwrap_or_default());
+        }
+        Ok(String::from_utf8_lossy(&answer.output).into_owned())
+    }
+
+    fn run(&self, arguments: &[&str]) -> Result<String> {
+        self.with_input(arguments, "")
+    }
+
+    fn line(&self, arguments: &[&str]) -> Result<String> {
+        Ok(self.run(arguments)?.trim_end().to_owned())
+    }
+
+    /// Whether this is the top of a repository that has a commit.
+    pub fn has_commits(&self) -> bool {
+        self.succeeds(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).unwrap_or(false)
+    }
+
+    fn branch(&self) -> Option<String> {
+        self.line(&["symbolic-ref", "--short", "--quiet", "HEAD"]).ok()
+    }
+
+    fn has_branch(&self, branch: &str) -> Result<bool> {
+        self.succeeds(&["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")])
+    }
+
+    /// Makes a worktree in `folder`, with a branch of the same name.
+    pub fn add_worktree(&self, folder: &Path, name: &str) -> Result<Worktree> {
+        let start = self.line(&["rev-parse", "HEAD"])?;
+        let base = self.branch().unwrap_or_else(|| start.clone());
+        for number in 1..1000 {
+            let name = if number == 1 { name.to_owned() } else { format!("{name}-{number}") };
+            let (path, branch) = (folder.join(&name), format!("mustercode/{name}"));
+            if path.exists() || self.has_branch(&branch)? {
+                continue;
+            }
+            let text = path.to_str().context("the folder's path is not valid text")?;
+            self.run(&["worktree", "add", "--quiet", "--no-track", "-b", &branch, text, &start])?;
+            return Ok(Worktree { path, branch, base, start });
+        }
+        bail!("there are too many worktrees named {name}")
+    }
+
+    /// Removes a worktree and its branch, with everything in them. Run it in
+    /// the main repository.
+    pub fn remove_worktree(&self, worktree: &Worktree) -> Result<()> {
+        if worktree.path.exists() {
+            let path = worktree.path.to_str().context("the folder's path is not valid text")?;
+            self.run(&["worktree", "remove", "--force", path])?;
+        } else {
+            self.run(&["worktree", "prune"])?;
+        }
+        if self.has_branch(&worktree.branch)? {
+            self.run(&["branch", "--quiet", "-D", "--", &worktree.branch])?;
+        }
+        Ok(())
+    }
+
+    /// What to compare with and go back to.
+    fn base(&self, worktree: &Worktree) -> Result<String> {
+        let branch = format!("refs/heads/{}", worktree.base);
+        let exists = self.succeeds(&["rev-parse", "--verify", "--quiet", &branch])?;
+        Ok(if exists { branch } else { worktree.start.clone() })
+    }
+
+    pub fn unfinished(&self, worktree: &Worktree) -> Result<Unfinished> {
+        let files = self.changed_files()?;
+        let base = self.base(worktree)?;
+        let branch = format!("refs/heads/{}", worktree.branch);
+        let mut arguments = vec!["rev-list", "--count", "HEAD"];
+        if self.has_branch(&worktree.branch)? {
+            arguments.push(&branch);
+        }
+        arguments.extend(["--not", &base, "--remotes"]);
+        Ok(Unfinished { files, commits: self.line(&arguments)?.parse()? })
+    }
+
+    fn changed_files(&self) -> Result<usize> {
+        let status =
+            self.run(&["status", "--porcelain", "--no-renames", "--untracked-files=all"])?;
+        Ok(status.lines().count())
+    }
+
+    fn conflicts(&self) -> Result<Vec<String>> {
+        let names = self.run(&["diff", "--name-only", "--diff-filter=U", "-z"])?;
+        Ok(names.split('\0').filter(|name| !name.is_empty()).map(str::to_owned).collect())
+    }
+
+    fn temporary_index(&self) -> Result<TemporaryIndex> {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let index = self.dir.join(self.line(&["rev-parse", "--git-path", "index"])?);
+        let name = format!("mustercode-index-{}", COUNT.fetch_add(1, Ordering::Relaxed));
+        let copy = TemporaryIndex(index.with_file_name(name));
+        // There is none before the first file is added.
+        if index.exists() {
+            std::fs::copy(&index, &copy.0).context("could not read the index")?;
+        }
+        // A file that cannot be read must not hide the others.
+        let add = ["add", "--intent-to-add", "--ignore-errors", "--", "."];
+        self.ask(Some(&copy.0), &add, "")?;
+        Ok(copy)
+    }
+
+    pub fn changes(&self, worktree: Option<&Worktree>, against: &Against) -> Result<Changes> {
+        if !self.succeeds(&["rev-parse", "--git-dir"])? {
+            bail!("this folder is not in a git repository");
+        }
+        if !self.has_commits() {
+            bail!("the repository has no commits yet");
+        }
+        let base = worktree.map(|worktree| self.base(worktree)).transpose()?;
+        let (mut ahead, mut behind) = (0, 0);
+        if let Some(base) = &base {
+            let range = format!("{base}...HEAD");
+            let counts = self.line(&["rev-list", "--left-right", "--count", &range])?;
+            let mut counts = counts.split_whitespace().map(str::parse);
+            (behind, ahead) =
+                (counts.next().transpose()?.unwrap_or(0), counts.next().transpose()?.unwrap_or(0));
+        }
+        let conflicts = self.conflicts()?;
+
+        // Whatever the user's settings are, this is what the window can read.
+        let mut arguments = vec!["diff"];
+        if let Against::Commit(_) = against {
+            arguments = vec!["show", "--format=", "--first-parent", "-m"];
+        }
+        arguments.extend(["--no-color", "--no-ext-diff", "--no-textconv", "--find-renames"]);
+        arguments.extend(["--unified=3", "--src-prefix=a/", "--dst-prefix=b/"]);
+        arguments.extend(["--submodule=short"]);
+        let mut index = None;
+        let from;
+        match against {
+            Against::Base => {
+                index = Some(self.temporary_index()?);
+                from = match &base {
+                    Some(base) => self.line(&["merge-base", base, "HEAD"])?,
+                    None => "HEAD".to_owned(),
+                };
+                arguments.push(&from);
+            }
+            Against::NotStaged => index = Some(self.temporary_index()?),
+            Against::Staged => arguments.push("--cached"),
+            Against::Commit(id) => {
+                if id.is_empty() || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+                    bail!("that is not a commit");
+                }
+                arguments.push(id);
+            }
+        }
+        // Git shows those in a form of their own.
+        let without: Vec<_> =
+            conflicts.iter().map(|path| format!(":(top,exclude,literal){path}")).collect();
+        arguments.push("--");
+        if !matches!(against, Against::Commit(_)) && !without.is_empty() {
+            arguments.push(":(top)");
+            arguments.extend(without.iter().map(String::as_str));
+        }
+        let answer = self.ask(index.as_ref().map(|index| index.0.as_path()), &arguments, "")?;
+        if !answer.ok {
+            bail!("{}", answer.error);
+        }
+        let mut patch = String::from_utf8_lossy(&answer.output).into_owned();
+        if answer.cut {
+            patch.truncate(patch.rfind("\ndiff --git ").map_or(0, |end| end + 1));
+        }
+        Ok(Changes {
+            branch: self.branch(),
+            ahead,
+            behind,
+            staged: !self.succeeds(&["diff", "--cached", "--quiet"])?,
+            uncommitted: self.changed_files()? > 0,
+            merging: self.succeeds(&["rev-parse", "--verify", "--quiet", "MERGE_HEAD"])?,
+            conflicts,
+            patch,
+            cut: answer.cut,
+        })
+    }
+
+    /// Applies a part of a patch to the files, or to what is staged. Git
+    /// refuses it if the lines around it are not what they were.
+    pub fn apply(&self, patch: &str, staged: bool, reverse: bool) -> Result<()> {
+        let mut arguments = vec!["apply", "--whitespace=nowarn"];
+        arguments.extend(staged.then_some("--cached"));
+        arguments.extend(reverse.then_some("--reverse"));
+        self.with_input(&arguments, patch).context("the files have changed since")?;
+        Ok(())
+    }
+
+    /// Without paths, all of them.
+    pub fn stage(&self, paths: &[String], staged: bool) -> Result<()> {
+        let mut arguments = match staged {
+            true => vec!["add", "--all", "--"],
+            false => vec!["reset", "--quiet", "--"],
+        };
+        let paths: Vec<_> = paths.iter().map(|path| format!(":(top,literal){path}")).collect();
+        arguments.extend(paths.iter().map(String::as_str));
+        self.run(&arguments).map(drop)
+    }
+
+    pub fn commit(&self, message: &str, all: bool) -> Result<()> {
+        if message.trim().is_empty() {
+            bail!("the commit needs a message");
+        }
+        if all {
+            if !self.conflicts()?.is_empty() {
+                bail!("resolve the conflicts first");
+            }
+            self.stage(&[], true)?;
+        }
+        self.with_input(&["commit", "--quiet", "--file=-"], message).map(drop)
+    }
+
+    pub fn log(&self, limit: usize) -> Result<Vec<Commit>> {
+        let limit = format!("--max-count={limit}");
+        let log = self.run(&["log", &limit, "--no-color", "--format=%H%x1f%an%x1f%ct%x1f%s"])?;
+        let commit = |line: &str| {
+            let mut fields = line.splitn(4, '\u{1f}').map(str::to_owned);
+            Some(Commit {
+                id: fields.next()?,
+                author: fields.next()?,
+                time: fields.next()?.parse().ok()?,
+                subject: fields.next()?,
+            })
+        };
+        Ok(log.lines().filter_map(commit).collect())
+    }
+
+    /// The local branches, last used first.
+    pub fn branches(&self) -> Result<Vec<String>> {
+        let format = "--format=%(refname:short)";
+        let list = self.run(&["for-each-ref", "--sort=-committerdate", format, "refs/heads"])?;
+        Ok(list.lines().map(str::to_owned).collect())
+    }
+
+    fn check_branch(&self, name: &str) -> Result<()> {
+        if name.starts_with('-') || !self.succeeds(&["check-ref-format", "--branch", name])? {
+            bail!("{name:?} is not a name for a branch");
+        }
+        Ok(())
+    }
+
+    pub fn rename_branch(&self, old: &str, new: &str) -> Result<()> {
+        self.check_branch(new)?;
+        self.run(&["branch", "--move", "--", old, new]).map(drop)
+    }
+
+    pub fn switch(&self, branch: &str, create: bool) -> Result<()> {
+        self.check_branch(branch)?;
+        let mut arguments = vec!["switch", "--quiet"];
+        arguments.extend(create.then_some("--create"));
+        arguments.push(branch);
+        self.run(&arguments).map(drop)
+    }
+
+    /// Brings what is new in the base into the worktree. Conflicts stay in the
+    /// files, and [`Git::changes`] lists them.
+    pub fn update(&self, worktree: &Worktree) -> Result<()> {
+        let base = self.base(worktree)?;
+        let result = self.run(&["merge", "--quiet", "--no-edit", &base]);
+        if result.is_err() && !self.conflicts()?.is_empty() {
+            return Ok(());
+        }
+        result.map(drop)
+    }
+
+    pub fn abort_merge(&self) -> Result<()> {
+        self.run(&["merge", "--abort"]).map(drop)
+    }
+
+    /// Moves the base to the worktree's branch, if that has everything the base
+    /// has. So this never makes a conflict in the user's own checkout.
+    pub fn land(&self, worktree: &Worktree) -> Result<()> {
+        if self.changed_files()? > 0 {
+            bail!("commit the changes first");
+        }
+        let base = self.base(worktree)?;
+        let Some(name) = base.strip_prefix("refs/heads/") else {
+            bail!("the branch {} is gone", worktree.base);
+        };
+        let new = self.line(&["rev-parse", "HEAD"])?;
+        if !self.succeeds(&["merge-base", "--is-ancestor", &base, &new])? {
+            bail!("{name} has new commits; update the task from it first");
+        }
+        let checkouts = self.run(&["worktree", "list", "--porcelain", "-z"])?;
+        let checkout = checkouts.split("\0\0").find_map(|entry| {
+            let mut lines = entry.trim_start_matches('\0').split('\0');
+            let path = lines.next()?.strip_prefix("worktree ")?;
+            lines.any(|line| line.strip_prefix("branch ") == Some(&base)).then_some(path)
+        });
+        match checkout {
+            // Git refuses if this would overwrite something that is not committed.
+            Some(path) => Git { dir: Path::new(path), ..*self }
+                .run(&["merge", "--quiet", "--ff-only", &new])
+                .map(drop),
+            None => {
+                let old = self.line(&["rev-parse", &base])?;
+                self.run(&["update-ref", &base, &new, &old]).map(drop)
+            }
+        }
+    }
+}
+
+/// A name for a folder and a branch, from what the user called the task.
+pub fn slug(name: &str) -> Option<String> {
+    let mut slug = String::new();
+    for c in name.to_lowercase().chars() {
+        match c {
+            'a'..='z' | '0'..='9' => slug.push(c),
+            _ if slug.is_empty() || slug.ends_with('-') => {}
+            _ => slug.push('-'),
+        }
+        if slug.len() >= 40 {
+            break;
+        }
+    }
+    Some(slug.trim_end_matches('-').to_owned()).filter(|slug| !slug.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Repository {
+        dir: tempfile::TempDir,
+        environment: Environment,
+    }
+
+    impl Repository {
+        /// Without the developer's own settings.
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let settings = dir.path().join("settings");
+            std::fs::write(&settings, "[user]\nname = a\nemail = a@example.com\n").unwrap();
+            let mut environment: Environment = std::env::vars().collect();
+            environment.insert("GIT_CONFIG_GLOBAL".into(), settings.to_str().unwrap().into());
+            environment.insert("GIT_CONFIG_NOSYSTEM".into(), "1".into());
+            let this = Self { dir, environment };
+            std::fs::create_dir(this.main()).unwrap();
+            this.git(&this.main()).run(&["init", "--quiet", "--initial-branch=main"]).unwrap();
+            this
+        }
+
+        fn with_commit() -> Self {
+            let this = Self::new();
+            let lines: String = (1..=30).map(|line| format!("line {line}\n")).collect();
+            std::fs::write(this.main().join("a.txt"), lines).unwrap();
+            this.git(&this.main()).commit("first", true).unwrap();
+            this
+        }
+
+        fn main(&self) -> PathBuf {
+            self.dir.path().join("main")
+        }
+
+        fn git<'a>(&'a self, dir: &'a Path) -> Git<'a> {
+            Git { dir, environment: &self.environment }
+        }
+
+        fn worktree(&self) -> Worktree {
+            let folder = self.dir.path().join("trees");
+            std::fs::create_dir_all(&folder).unwrap();
+            self.git(&self.main()).add_worktree(&folder, "fix").unwrap()
+        }
+    }
+
+    fn replace(path: &Path, old: &str, new: &str) {
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains(old));
+        std::fs::write(path, text.replace(old, new)).unwrap();
+    }
+
+    fn hunks(patch: &str) -> (String, Vec<String>) {
+        let mut parts = patch.split("\n@@ ");
+        let header = parts.next().unwrap().to_owned();
+        (header, parts.map(|part| format!("\n@@ {}\n", part.trim_end_matches('\n'))).collect())
+    }
+
+    #[test]
+    fn shows_new_changed_and_committed_files_without_staging_them() {
+        let repository = Repository::with_commit();
+        let tree = repository.worktree();
+        assert_eq!((tree.branch.as_str(), tree.base.as_str()), ("mustercode/fix", "main"));
+        let git = repository.git(&tree.path);
+        let clean = git.changes(Some(&tree), &Against::Base).unwrap();
+        assert_eq!((clean.patch.as_str(), clean.uncommitted, clean.ahead), ("", false, 0));
+
+        replace(&tree.path.join("a.txt"), "line 3\n", "line three\n");
+        git.commit("second", true).unwrap();
+        std::fs::write(tree.path.join("ü b.txt"), "new\n").unwrap();
+        let all = git.changes(Some(&tree), &Against::Base).unwrap();
+        assert!(all.patch.contains("+line three") && all.patch.contains("+new"));
+        assert!(all.patch.contains("b/ü b.txt"));
+        assert_eq!((all.ahead, all.behind, all.staged, all.uncommitted), (1, 0, false, true));
+        let new = git.changes(Some(&tree), &Against::NotStaged).unwrap();
+        assert!(!new.patch.contains("+line three") && new.patch.contains("+new"));
+        assert_eq!(git.changes(Some(&tree), &Against::Staged).unwrap().patch, "");
+
+        git.stage(&["ü b.txt".into()], true).unwrap();
+        let staged = git.changes(Some(&tree), &Against::Staged).unwrap();
+        assert!(staged.staged && staged.patch.contains("+new"));
+        let log = git.log(10).unwrap();
+        assert_eq!(log.iter().map(|c| c.subject.as_str()).collect::<Vec<_>>(), ["second", "first"]);
+        let commit = git.changes(None, &Against::Commit(log[0].id.clone())).unwrap();
+        assert!(commit.patch.contains("+line three") && !commit.patch.contains("+new"));
+        assert!(git.changes(None, &Against::Commit("--output=x".into())).is_err());
+        // Nothing of ours stays behind.
+        let folder = tree.path.join(git.line(&["rev-parse", "--git-dir"]).unwrap());
+        let files = std::fs::read_dir(folder).unwrap().map(|file| file.unwrap().file_name());
+        assert!(files.into_iter().all(|name| !name.to_string_lossy().contains("mustercode")));
+    }
+
+    #[test]
+    fn rejects_one_part_and_refuses_an_old_one() {
+        let repository = Repository::with_commit();
+        let main = repository.main();
+        let (git, file) = (repository.git(&main), main.join("a.txt"));
+        replace(&file, "line 3\n", "line three\n");
+        replace(&file, "line 25\n", "line twenty-five\n");
+        let patch = git.changes(None, &Against::Base).unwrap().patch;
+        let (header, parts) = hunks(&patch);
+        assert_eq!(parts.len(), 2);
+        let first = format!("{header}{}", parts[0]);
+        git.apply(&first, false, true).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("line 3\n") && text.contains("line twenty-five\n"));
+        assert!(git.apply(&first, false, true).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        // It can be taken back.
+        git.apply(&first, false, false).unwrap();
+        assert!(std::fs::read_to_string(&file).unwrap().contains("line three\n"));
+
+        git.apply(&first, true, false).unwrap();
+        let staged = git.changes(None, &Against::Staged).unwrap().patch;
+        assert!(staged.contains("+line three") && !staged.contains("twenty-five"));
+        git.commit("one part", false).unwrap();
+        let left = git.changes(None, &Against::Base).unwrap().patch;
+        assert!(!left.contains("line three") && left.contains("+line twenty-five"));
+        // A patch cannot reach outside the repository.
+        let outside = "--- /dev/null\n+++ b/../outside\n@@ -0,0 +1 @@\n+x\n";
+        assert!(git.apply(outside, false, false).is_err());
+    }
+
+    #[test]
+    fn knows_what_would_be_lost() {
+        let repository = Repository::with_commit();
+        let main = repository.main();
+        let tree = repository.worktree();
+        let git = repository.git(&tree.path);
+        let lost = || {
+            let Unfinished { files, commits } = git.unfinished(&tree).unwrap();
+            (files, commits)
+        };
+        assert_eq!(lost(), (0, 0));
+        std::fs::create_dir(tree.path.join("new")).unwrap();
+        std::fs::write(tree.path.join("new/one"), "1").unwrap();
+        std::fs::write(tree.path.join("new/two"), "2").unwrap();
+        assert_eq!(lost(), (2, 0));
+        assert!(git.land(&tree).is_err());
+        git.commit("two files", true).unwrap();
+        assert_eq!(lost(), (0, 1));
+        // Also when something else is checked out in the worktree.
+        git.run(&["switch", "--quiet", "--detach", &tree.start]).unwrap();
+        assert_eq!(lost(), (0, 1));
+        git.switch(&tree.branch, false).unwrap();
+
+        git.land(&tree).unwrap();
+        assert_eq!(lost(), (0, 0));
+        assert!(main.join("new/one").exists());
+        repository.git(&main).remove_worktree(&tree).unwrap();
+        assert!(!tree.path.exists());
+        assert_eq!(repository.git(&main).branches().unwrap(), ["main"]);
+    }
+
+    #[test]
+    fn conflicts_stay_in_the_worktree() {
+        let repository = Repository::with_commit();
+        let main = repository.main();
+        let tree = repository.worktree();
+        let git = repository.git(&tree.path);
+        replace(&tree.path.join("a.txt"), "line 3\n", "theirs\n");
+        git.commit("in the task", true).unwrap();
+        replace(&main.join("a.txt"), "line 3\n", "ours\n");
+        repository.git(&main).commit("in main", true).unwrap();
+        assert!(git.land(&tree).unwrap_err().to_string().contains("update the task"));
+
+        git.update(&tree).unwrap();
+        std::fs::write(tree.path.join("other"), "x\n").unwrap();
+        for against in [Against::Base, Against::NotStaged] {
+            let changes = git.changes(Some(&tree), &against).unwrap();
+            assert_eq!(changes.conflicts, ["a.txt"]);
+            assert!(changes.merging && !changes.patch.contains("a.txt"));
+            assert!(changes.patch.contains("other"));
+        }
+        assert!(git.commit("with conflicts", true).is_err());
+        git.abort_merge().unwrap();
+        assert!(git.changes(Some(&tree), &Against::Base).unwrap().conflicts.is_empty());
+
+        git.update(&tree).unwrap();
+        std::fs::write(tree.path.join("a.txt"), "both\n").unwrap();
+        git.stage(&["a.txt".into()], true).unwrap();
+        git.commit("merged", true).unwrap();
+        git.land(&tree).unwrap();
+        assert_eq!(std::fs::read_to_string(main.join("a.txt")).unwrap(), "both\n");
+    }
+
+    #[test]
+    fn landing_keeps_what_the_user_has_not_committed() {
+        let repository = Repository::with_commit();
+        let main = repository.main();
+        let tree = repository.worktree();
+        let git = repository.git(&tree.path);
+        replace(&tree.path.join("a.txt"), "line 3\n", "from the task\n");
+        git.commit("in the task", true).unwrap();
+        replace(&main.join("a.txt"), "line 9\n", "mine\n");
+        assert!(git.land(&tree).is_err());
+        assert!(std::fs::read_to_string(main.join("a.txt")).unwrap().contains("mine\n"));
+        // The base can also be one that is not checked out.
+        repository.git(&main).switch("other", true).unwrap();
+        git.land(&tree).unwrap();
+        assert!(std::fs::read_to_string(main.join("a.txt")).unwrap().contains("mine\n"));
+        assert_eq!(git.unfinished(&tree).unwrap(), Unfinished::default());
+    }
+
+    #[test]
+    fn names_do_not_clash() {
+        let repository = Repository::with_commit();
+        let (first, second) = (repository.worktree(), repository.worktree());
+        assert_eq!(second.branch, "mustercode/fix-2");
+        assert_ne!(first.path, second.path);
+        let git = repository.git(&second.path);
+        assert!(git.rename_branch(&second.branch, "-d").is_err());
+        git.rename_branch(&second.branch, "feature/x").unwrap();
+        assert_eq!(git.branch().unwrap(), "feature/x");
+        assert!(!Repository::new().git(&repository.dir.path().join("trees")).has_commits());
+        assert_eq!(slug("  Fix: the Ünicode bug! ").as_deref(), Some("fix-the-nicode-bug"));
+        assert_eq!(slug("日本"), None);
+    }
+
+    #[test]
+    fn a_long_patch_is_cut_between_files() {
+        let repository = Repository::with_commit();
+        let main = repository.main();
+        for name in ["b", "c", "d"] {
+            std::fs::write(main.join(name), format!("{name} line\n").repeat(300_000)).unwrap();
+        }
+        let changes = repository.git(&main).changes(None, &Against::Base).unwrap();
+        assert!(changes.cut && changes.patch.len() as u64 <= MAX_PATCH);
+        assert!(changes.patch.contains("+++ b/b\n") && !changes.patch.contains("+++ b/d\n"));
+        assert!(changes.patch.ends_with("+b line\n"));
+    }
+}

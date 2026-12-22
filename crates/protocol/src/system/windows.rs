@@ -15,7 +15,7 @@ pub fn default_paths() -> Option<Paths> {
     // Windows gives only the user, administrators and the system access to it.
     let state = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Mustercode");
     let config = PathBuf::from(std::env::var_os("APPDATA")?).join("Mustercode");
-    Some(Paths { state, config })
+    Some(Paths { worktrees: state.join("worktrees"), state, config })
 }
 
 pub fn private_dir(path: &Path) -> io::Result<()> {
