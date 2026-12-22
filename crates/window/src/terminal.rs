@@ -146,6 +146,45 @@ fn cells(line: &[Run]) -> impl Iterator<Item = (u16, u16, &str)> {
     })
 }
 
+/// The parts of a run that are drawn on their own: text whose characters each
+/// fill one cell, and symbols that have to fit in their cells.
+enum Piece<'a> {
+    Text(u16, &'a str),
+    Symbol(u16, u16, &'a str),
+}
+
+fn is_symbol(cell: &str) -> bool {
+    // Boxes and blocks have to fill their cell, so they are drawn as text.
+    let symbol = |c| matches!(c, '\u{2190}'..='\u{24ff}' | '\u{25a0}'..='\u{27ff}' | '\u{2900}'..='\u{2bff}' | '\u{1f000}'..='\u{1faff}');
+    cell.chars().any(symbol)
+}
+
+fn pieces(run: &Run) -> Vec<Piece<'_>> {
+    if run.text.is_ascii() {
+        return vec![Piece::Text(run.col, &run.text)];
+    }
+    let mut pieces = Vec::new();
+    let mut text = 0..0;
+    let mut text_col = run.col;
+    for (col, width, cell) in cells(std::slice::from_ref(run)) {
+        let end = text.end + cell.len();
+        if width == 1 && !is_symbol(cell) && cell.chars().count() == 1 {
+            text.end = end;
+            continue;
+        }
+        if !text.is_empty() {
+            pieces.push(Piece::Text(text_col, &run.text[text]));
+        }
+        pieces.push(Piece::Symbol(col, width, cell));
+        text = end..end;
+        text_col = col + width;
+    }
+    if !text.is_empty() {
+        pieces.push(Piece::Text(text_col, &run.text[text]));
+    }
+    pieces
+}
+
 pub struct Shown {
     pub screen: Rc<Screen>,
     pub selection: Option<Selection>,
@@ -188,12 +227,6 @@ fn paint(shown: &Shown, grid: &Grid, window: &mut Window, cx: &mut App) {
         let width = grid.cell.width * f32::from(width);
         Bounds::new(grid.at(col, row), size(width, grid.cell.height))
     };
-    let draw =
-        |text: SharedString, runs: &[TextRun], at, force, window: &mut Window, cx: &mut App| {
-            let line = window.text_system().shape_line(text, font_size, runs, force);
-            // This fails only for a glyph that cannot be drawn.
-            let _ = line.paint(at, grid.cell.height, TextAlign::Left, None, window, cx);
-        };
     for (row, line) in screen.lines.iter().enumerate() {
         for run in line {
             let style = &run.style;
@@ -233,9 +266,25 @@ fn paint(shown: &Shown, grid: &Grid, window: &mut Window, cx: &mut App) {
                     .strikeout
                     .then(|| StrikethroughStyle { thickness: px(1.), color: Some(fg) }),
             };
-            let simple = run.text.chars().count() == usize::from(run.width);
-            let force = simple.then_some(grid.cell.width);
-            draw(run.text.clone().into(), &[text_run], grid.at(run.col, row), force, window, cx);
+            for piece in pieces(run) {
+                let (col, cells, text) = match piece {
+                    Piece::Text(col, text) => (col, None, text),
+                    Piece::Symbol(col, width, text) => (col, Some(width), text),
+                };
+                let run = [TextRun { len: text.len(), ..text_run.clone() }];
+                let text = SharedString::from(text.to_owned());
+                let system = window.text_system();
+                let force = cells.is_none().then_some(grid.cell.width);
+                let mut line = system.shape_line(text.clone(), font_size, &run, force);
+                // Symbols often come from another font, where they are wider.
+                let room = cells.map(|cells| grid.cell.width * f32::from(cells));
+                if let Some(room) = room.filter(|room| line.width > *room) {
+                    line = system.shape_line(text, font_size * (room / line.width), &run, None);
+                }
+                // This fails only for a glyph that cannot be drawn.
+                let at = grid.at(col, row);
+                let _ = line.paint(at, grid.cell.height, TextAlign::Left, None, window, cx);
+            }
         }
         let columns = shown.selection.and_then(|s| s.columns(top + row, screen.frame.cols));
         if let Some((first, last)) = columns.filter(|(first, last)| first <= last) {
@@ -316,6 +365,18 @@ mod tests {
         assert_eq!(text((6, 3), (5, 8)), "abc\n  en");
         // Scrolled away.
         assert_eq!(text((1, 0), (2, 3)), "");
+    }
+
+    #[test]
+    fn symbols_are_drawn_on_their_own() {
+        let screen = screen(&[&[(2, 6, "a│⏸é b"), (8, 2, "日")]]);
+        let pieces: Vec<_> = screen.lines[0].iter().flat_map(pieces).collect();
+        let shown = pieces.iter().map(|piece| match piece {
+            Piece::Text(col, text) => (*col, 0, *text),
+            Piece::Symbol(col, width, text) => (*col, *width, *text),
+        });
+        let expected = [(2, 0, "a│"), (4, 1, "⏸"), (5, 0, "é b"), (8, 2, "日")];
+        assert_eq!(shown.collect::<Vec<_>>(), expected);
     }
 
     #[test]
