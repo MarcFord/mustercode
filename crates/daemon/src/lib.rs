@@ -7,7 +7,9 @@ pub mod agents;
 mod core;
 mod detect;
 pub mod environment;
+mod history;
 pub mod platform;
+mod runs;
 mod server;
 mod store;
 mod terminal;
@@ -30,9 +32,7 @@ static LOG: OnceLock<Mutex<File>> = OnceLock::new();
 
 /// Writes to the daemon's log. Never pass anything an agent or a user wrote.
 pub(crate) fn log(message: Arguments) {
-    let time = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default();
+    let time = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
     match LOG.get() {
         Some(file) => drop(writeln!(lock(file), "{} {message}", time.as_secs())),
         None => eprintln!("{message}"),
@@ -63,10 +63,7 @@ pub fn start_detached() -> Result<()> {
     if let Some(home) = std::env::home_dir().filter(|home| home.is_dir()) {
         command.current_dir(home);
     }
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     platform::detach(&mut command);
     let mut child = command.spawn()?;
     std::thread::spawn(move || child.wait());

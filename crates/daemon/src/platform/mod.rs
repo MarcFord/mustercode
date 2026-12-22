@@ -30,10 +30,7 @@ impl Paths {
     pub fn find() -> Result<Self> {
         if let Some(dir) = std::env::var_os(DIR_VARIABLE) {
             let dir = PathBuf::from(dir);
-            return Ok(Self {
-                state: dir.clone(),
-                config: dir,
-            });
+            return Ok(Self { state: dir.clone(), config: dir });
         }
         default_paths().context("could not find the home directory")
     }

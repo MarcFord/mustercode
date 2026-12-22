@@ -14,13 +14,9 @@ use super::Paths;
 pub fn default_paths() -> Option<Paths> {
     let home = std::env::home_dir()?;
     let from = |variable: &str| {
-        std::env::var_os(variable)
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
+        std::env::var_os(variable).map(PathBuf::from).filter(|path| path.is_absolute())
     };
-    let config = from("XDG_CONFIG_HOME")
-        .unwrap_or_else(|| home.join(".config"))
-        .join("mustercode");
+    let config = from("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config")).join("mustercode");
     if cfg!(target_os = "macos") {
         let state = home.join("Library/Application Support/Mustercode");
         return Some(Paths { state, config });
@@ -31,20 +27,12 @@ pub fn default_paths() -> Option<Paths> {
 }
 
 pub fn private_dir(path: &Path) -> io::Result<()> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)?;
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
 }
 
 pub fn private_file(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
+    let file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
     Ok(file)
 }
@@ -92,23 +80,15 @@ pub fn kill(group: u32) {
 #[cfg(target_os = "linux")]
 pub fn command_line(pid: u32) -> Option<Vec<String>> {
     let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    let words = bytes
-        .split(|byte| *byte == 0)
-        .filter(|word| !word.is_empty());
-    Some(
-        words
-            .map(|word| String::from_utf8_lossy(word).into_owned())
-            .collect(),
-    )
+    let words = bytes.split(|byte| *byte == 0).filter(|word| !word.is_empty());
+    Some(words.map(|word| String::from_utf8_lossy(word).into_owned()).collect())
 }
 
 /// The program and arguments of a running process.
 #[cfg(not(target_os = "linux"))]
 pub fn command_line(pid: u32) -> Option<Vec<String>> {
-    let output = Command::new("ps")
-        .args(["-o", "command=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
+    let output =
+        Command::new("ps").args(["-o", "command=", "-p", &pid.to_string()]).output().ok()?;
     let line = String::from_utf8_lossy(&output.stdout);
     Some(line.split_whitespace().map(String::from).collect())
 }
@@ -124,9 +104,17 @@ pub fn login_shell(program: &str, argument: &str) -> Option<Command> {
     Some(command)
 }
 
+/// Gives memory that we have freed back to the system.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn release_memory() {
+    // SAFETY: has no requirements.
+    unsafe { libc::malloc_trim(0) };
+}
+
+/// Not needed elsewhere, or not known to help.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn release_memory() {}
+
 pub fn default_shell() -> String {
-    std::env::var("SHELL")
-        .ok()
-        .filter(|shell| !shell.is_empty())
-        .unwrap_or("/bin/sh".into())
+    std::env::var("SHELL").ok().filter(|shell| !shell.is_empty()).unwrap_or("/bin/sh".into())
 }

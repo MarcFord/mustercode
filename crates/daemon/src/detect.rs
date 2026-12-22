@@ -7,11 +7,11 @@
 //! The rule format and the way screens are divided are adapted from Herdr
 //! (<https://github.com/herdrdev/herdr>, Apache-2.0).
 
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, path::Path, sync::OnceLock};
 
 use anyhow::{Context as _, Result, bail};
 use mustercode_protocol::State;
-use regex::Regex;
+use regex_lite::Regex;
 use serde::Deserialize;
 
 const BUILT_IN: &[(&str, &str)] = &[
@@ -21,7 +21,13 @@ const BUILT_IN: &[(&str, &str)] = &[
     ("opencode", include_str!("../rules/opencode.toml")),
 ];
 
-pub struct Detector(HashMap<String, Vec<Rule>>);
+pub struct Detector(HashMap<String, Agent>);
+
+/// Compiled when the agent is first seen, because rules take some memory.
+struct Agent {
+    source: &'static str,
+    rules: OnceLock<Vec<Rule>>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,8 +90,7 @@ impl Detector {
     pub fn load(overrides: &Path) -> Self {
         let mut agents = HashMap::new();
         for (agent, source) in BUILT_IN {
-            let rules = parse(source).expect("built-in rules are valid");
-            agents.insert(agent.to_string(), rules);
+            agents.insert(agent.to_string(), Agent { source, rules: OnceLock::new() });
         }
         for entry in std::fs::read_dir(overrides).into_iter().flatten().flatten() {
             let path = entry.path();
@@ -95,11 +100,11 @@ impl Detector {
             if path.extension().is_none_or(|extension| extension != "toml") {
                 continue;
             }
-            let rules = std::fs::read_to_string(&path)
-                .map_err(Into::into)
-                .and_then(|s| parse(&s));
+            let rules = std::fs::read_to_string(&path).map_err(Into::into).and_then(|s| parse(&s));
             match rules {
-                Ok(rules) => drop(agents.insert(agent.to_owned(), rules)),
+                Ok(rules) => {
+                    agents.insert(agent.to_owned(), Agent { source: "", rules: rules.into() });
+                }
                 Err(error) => crate::log(format_args!("ignoring {}: {error:#}", path.display())),
             }
         }
@@ -107,10 +112,20 @@ impl Detector {
     }
 
     pub fn read(&self, agent: &str, title: &str, screen: &str) -> Reading {
-        let rules = self.0.get(agent).into_iter().flatten();
-        let rule = rules.into_iter().find(|rule| {
-            let text = rule.region.of(title, screen);
-            rule.condition.holds(text, &text.to_lowercase())
+        let Some(agent) = self.0.get(agent) else { return Reading::Unknown };
+        let rules =
+            agent.rules.get_or_init(|| parse(agent.source).expect("built-in rules are valid"));
+        // Many rules look at the same region.
+        let mut regions: Vec<(Region, &str, String)> = Vec::new();
+        let rule = rules.iter().find(|rule| {
+            let known = regions.iter().position(|(region, ..)| *region == rule.region);
+            let index = known.unwrap_or_else(|| {
+                let text = rule.region.of(title, screen);
+                regions.push((rule.region, text, text.to_lowercase()));
+                regions.len() - 1
+            });
+            let (_, text, lower) = &regions[index];
+            rule.condition.holds(text, lower)
         });
         match rule {
             Some(rule) => rule.state.map_or(Reading::Unchanged, Reading::State),
@@ -139,20 +154,13 @@ fn parse(source: &str) -> Result<Vec<Rule>> {
 impl Condition {
     fn compile(source: &ConditionSource) -> Result<Self> {
         let regexes = |list: &[String]| -> Result<Vec<Regex>> {
-            Ok(list
-                .iter()
-                .map(|pattern| Regex::new(pattern))
-                .collect::<Result<_, _>>()?)
+            Ok(list.iter().map(|pattern| Regex::new(pattern)).collect::<Result<_, _>>()?)
         };
         let nested = |list: &[ConditionSource]| -> Result<Vec<Self>> {
             list.iter().map(Self::compile).collect()
         };
         Ok(Self {
-            contains: source
-                .contains
-                .iter()
-                .map(|text| text.to_lowercase())
-                .collect(),
+            contains: source.contains.iter().map(|text| text.to_lowercase()).collect(),
             regex: regexes(&source.regex)?,
             line_regex: regexes(&source.line_regex)?,
             all: nested(&source.all)?,
@@ -164,19 +172,10 @@ impl Condition {
     fn holds(&self, text: &str, lower: &str) -> bool {
         self.contains.iter().all(|part| lower.contains(part))
             && self.regex.iter().all(|regex| regex.is_match(text))
-            && self
-                .line_regex
-                .iter()
-                .all(|regex| text.lines().any(|line| regex.is_match(line)))
-            && self
-                .all
-                .iter()
-                .all(|condition| condition.holds(text, lower))
+            && self.line_regex.iter().all(|regex| text.lines().any(|line| regex.is_match(line)))
+            && self.all.iter().all(|condition| condition.holds(text, lower))
             && (self.any.is_empty() || self.any.iter().any(|c| c.holds(text, lower)))
-            && !self
-                .not
-                .iter()
-                .any(|condition| condition.holds(text, lower))
+            && !self.not.iter().any(|condition| condition.holds(text, lower))
     }
 }
 
@@ -249,9 +248,7 @@ impl Region {
             Self::LastLineAbovePromptBox => {
                 let end = lines.rules().rev().nth(1).unwrap_or(lines.len());
                 let last = lines.filled().rev().find(|index| *index < end);
-                last.map_or("", |index| {
-                    lines.slice(index, index + 1).trim_end_matches('\n')
-                })
+                last.map_or("", |index| lines.slice(index, index + 1).trim_end_matches('\n'))
             }
             Self::AfterLastPrompt => {
                 let prompt = lines.last_prompt();
@@ -309,17 +306,14 @@ impl<'a> Lines<'a> {
     }
 
     fn last_prompt(&self) -> Option<usize> {
-        self.lines
-            .iter()
-            .rposition(|(_, line)| *line == "›" || line.starts_with("› "))
+        self.lines.iter().rposition(|(_, line)| *line == "›" || line.starts_with("› "))
     }
 
     /// The last prompt, unless there is output below it.
     fn current_prompt(&self) -> Option<usize> {
         let prompt = self.last_prompt()?;
-        let answered = self.lines[prompt + 1..]
-            .iter()
-            .any(|(_, line)| line.starts_with(['•', '■', '✗', '✓']));
+        let answered =
+            self.lines[prompt + 1..].iter().any(|(_, line)| line.starts_with(['•', '■', '✗', '✓']));
         (!answered).then_some(prompt)
     }
 }
@@ -336,12 +330,7 @@ mod tests {
     }
 
     fn state(agent: &str, title: &str, screen: &str) -> Option<State> {
-        read(
-            &Detector::load(Path::new("/nonexistent")),
-            agent,
-            title,
-            screen,
-        )
+        read(&Detector::load(Path::new("/nonexistent")), agent, title, screen)
     }
 
     // Copied from Claude Code 2.1.354.
@@ -376,23 +365,29 @@ mod tests {
 
     #[test]
     fn claude() {
-        assert_eq!(
-            state("claude", "✳ Claude Code", CLAUDE_IDLE),
-            Some(State::Idle)
-        );
-        assert_eq!(
-            state("claude", "◐ Fix greeting", CLAUDE_IDLE),
-            Some(State::Working)
-        );
-        assert_eq!(
-            state("claude", "✳ Claude Code", CLAUDE_TRUST),
-            Some(State::NeedsYou)
-        );
-        assert_eq!(
-            state("claude", "✳ Fix greeting", CLAUDE_APPROVAL),
-            Some(State::NeedsYou)
-        );
+        assert_eq!(state("claude", "✳ Claude Code", CLAUDE_IDLE), Some(State::Idle));
+        assert_eq!(state("claude", "◐ Fix greeting", CLAUDE_IDLE), Some(State::Working));
+        assert_eq!(state("claude", "✳ Claude Code", CLAUDE_TRUST), Some(State::NeedsYou));
+        assert_eq!(state("claude", "✳ Fix greeting", CLAUDE_APPROVAL), Some(State::NeedsYou));
         assert_eq!(state("claude", "", "$ ls\n"), None);
+    }
+
+    /// Prints how long it takes to read a state. Run it like the one in `terminal.rs`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn speed() {
+        let detector = Detector::load(Path::new("/nonexistent"));
+        let output = "  Some output of an agent that fills the screen, with words.\n".repeat(50);
+        for (agent, screen) in
+            [("claude", output.clone() + CLAUDE_IDLE), ("codex", output.clone() + "› \n")]
+        {
+            detector.read(agent, "", &screen);
+            let start = std::time::Instant::now();
+            for _ in 0..1000 {
+                detector.read(agent, "", &screen);
+            }
+            println!("one {agent} state: {:?}", start.elapsed() / 1000);
+        }
     }
 
     #[test]
@@ -400,11 +395,15 @@ mod tests {
         assert_eq!(state("codex", "⠋ project", "› \n"), Some(State::Working));
         assert_eq!(state("codex", "Action Required", ""), Some(State::NeedsYou));
         assert_eq!(state("grok", "fix - grok", ""), Some(State::Idle));
-        assert_eq!(
-            state("opencode", "", "△ Permission required"),
-            Some(State::NeedsYou)
-        );
+        assert_eq!(state("opencode", "", "△ Permission required"), Some(State::NeedsYou));
         assert_eq!(state("unheard-of", "", "anything"), None);
+    }
+
+    #[test]
+    fn built_in_rules_are_valid() {
+        for (agent, source) in BUILT_IN {
+            assert!(!parse(source).unwrap().is_empty(), "{agent}");
+        }
     }
 
     #[test]
@@ -428,9 +427,6 @@ mod tests {
         std::fs::write(dir.path().join("codex.toml"), "not toml [").unwrap();
         let detector = Detector::load(dir.path());
         assert_eq!(read(&detector, "claude", "", "busy"), Some(State::Working));
-        assert_eq!(
-            read(&detector, "codex", "Action Required", ""),
-            Some(State::NeedsYou)
-        );
+        assert_eq!(read(&detector, "codex", "Action Required", ""), Some(State::NeedsYou));
     }
 }

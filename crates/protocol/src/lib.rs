@@ -125,26 +125,17 @@ impl Request {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ServerMessage {
-    Reply {
-        id: u64,
-        result: Result<Response, String>,
-    },
+    Reply { id: u64, result: Result<Response, String> },
     Event(Event),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Response {
-    Hello {
-        protocol: u32,
-        version: String,
-        pid: u32,
-    },
+    Hello { protocol: u32, version: String, pid: u32 },
     Done,
     Sessions(Vec<SessionInfo>),
-    Started {
-        session: SessionId,
-    },
+    Started { session: SessionId },
     Content(Content),
 }
 
@@ -152,10 +143,7 @@ pub enum Response {
 #[serde(rename_all = "snake_case")]
 pub enum Event {
     Sessions(Vec<SessionInfo>),
-    Content {
-        session: SessionId,
-        content: Content,
-    },
+    Content { session: SessionId, content: Content },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,10 +170,7 @@ pub struct TerminalSize {
 
 impl Default for TerminalSize {
     fn default() -> Self {
-        Self {
-            cols: 100,
-            rows: 30,
-        }
+        Self { cols: 100, rows: 30 }
     }
 }
 

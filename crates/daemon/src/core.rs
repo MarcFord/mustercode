@@ -28,7 +28,7 @@ use crate::{
     platform::Paths,
     server::Clients,
     store::{self, Saved, SavedSession},
-    terminal::{Launch, Terminal, TerminalEvent},
+    terminal::{Launch, Terminal, TerminalEvent, Trim},
     track::Tracker,
 };
 
@@ -102,10 +102,13 @@ struct Foreground {
 }
 
 /// How much of a session's content a client has.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct Position {
     generation: u64,
+    /// Of a transcript.
     version: u64,
+    /// A hash of each line of a terminal.
+    lines: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -126,10 +129,7 @@ impl Signal {
             None => self.condvar.wait_while(raised, |raised| !*raised).unwrap(),
             Some(until) => {
                 let timeout = until.saturating_duration_since(Instant::now());
-                self.condvar
-                    .wait_timeout_while(raised, timeout, |raised| !*raised)
-                    .unwrap()
-                    .0
+                self.condvar.wait_timeout_while(raised, timeout, |raised| !*raised).unwrap().0
             }
         };
         *raised = false;
@@ -170,11 +170,7 @@ impl Session {
             name: self.spec.name.clone(),
             title: self.title.clone(),
             agent: self.agent.map(Into::into),
-            state: if ended.is_some() {
-                State::Exited
-            } else {
-                self.tracker.state
-            },
+            state: if ended.is_some() { State::Exited } else { self.tracker.state },
             turns: self.tracker.turns,
             unattended: self.unattended.filter(|_| ended.is_none()),
             pid: pid.filter(|_| ended.is_none()),
@@ -184,11 +180,7 @@ impl Session {
     }
 
     fn end(&mut self, code: Option<i32>) {
-        self.ended = Some(Ended {
-            code,
-            at: Instant::now(),
-            earlier: false,
-        });
+        self.ended = Some(Ended { code, at: Instant::now(), earlier: false });
     }
 }
 
@@ -196,25 +188,16 @@ impl Daemon {
     pub fn new(paths: Paths) -> Result<Arc<Self>> {
         let exe = std::env::current_exe()?;
         let saved = store::load(&paths.sessions()).unwrap_or_else(|error| {
-            crate::log(format_args!(
-                "starting without the saved sessions: {error:#}"
-            ));
+            crate::log(format_args!("starting without the saved sessions: {error:#}"));
             let _ = std::fs::rename(paths.sessions(), paths.sessions().with_extension("damaged"));
             Saved::default()
         });
-        let mut sessions = Sessions {
-            last_id: saved.last_id,
-            ..Sessions::default()
-        };
+        let mut sessions = Sessions { last_id: saved.last_id, ..Sessions::default() };
         for old in saved.sessions {
             let mut session = Session::new(old.spec, old.size);
             session.conversation = old.conversation;
             if old.ended {
-                session.ended = Some(Ended {
-                    code: None,
-                    at: Instant::now(),
-                    earlier: true,
-                });
+                session.ended = Some(Ended { code: None, at: Instant::now(), earlier: true });
                 session.note = Some("ended before the daemon was restarted".into());
             }
             sessions.last_id = sessions.last_id.max(old.id);
@@ -222,10 +205,7 @@ impl Daemon {
         }
         Ok(Arc::new(Self {
             detector: Detector::load(&paths.config.join("rules")),
-            exe: exe
-                .to_str()
-                .context("the program's path is not valid text")?
-                .to_owned(),
+            exe: exe.to_str().context("the program's path is not valid text")?.to_owned(),
             paths,
             clients: Clients::default(),
             environment: UserEnvironment::default(),
@@ -241,10 +221,7 @@ impl Daemon {
         // Chosen before any client can add a session, which must not start twice.
         let ids: Vec<SessionId> = {
             let sessions = lock(&self.sessions);
-            let old = sessions
-                .all
-                .iter()
-                .filter(|(_, session)| session.ended.is_none());
+            let old = sessions.all.iter().filter(|(_, session)| session.ended.is_none());
             old.map(|(id, _)| *id).collect()
         };
         let this = self.clone();
@@ -266,41 +243,26 @@ impl Daemon {
     }
 
     pub fn list(&self) -> Vec<SessionInfo> {
-        lock(&self.sessions)
-            .all
-            .iter()
-            .map(|(id, session)| session.info(*id))
-            .collect()
+        lock(&self.sessions).all.iter().map(|(id, session)| session.info(*id)).collect()
     }
 
     pub fn content(&self, id: SessionId, position: Position) -> Result<(Content, Position)> {
-        let (program, generation, size) = self.with(id, |session| {
-            (session.program.clone(), session.generation, session.size)
-        })?;
+        let (program, generation, size) =
+            self.with(id, |session| (session.program.clone(), session.generation, session.size))?;
         let mut position = position;
         if position.generation != generation {
-            position = Position {
-                generation,
-                version: 0,
-            };
+            position = Position { generation, ..Position::default() };
         }
         let content = match program {
-            Some(Program::Terminal(terminal)) => Content::Frame(terminal.frame()),
+            Some(Program::Terminal(terminal)) => {
+                Content::Frame(terminal.frame(&mut position.lines))
+            }
             Some(Program::Acp(acp)) => {
                 let (transcript, version) = acp.changes(position.version);
                 position.version = version;
                 Content::Transcript(transcript)
             }
-            None => Content::Frame(Frame {
-                cols: size.cols,
-                rows: size.rows,
-                lines: vec![],
-                cursor: None,
-                offset: 0,
-                history: 0,
-                app_cursor: false,
-                bracketed_paste: false,
-            }),
+            None => Content::Frame(Frame { cols: size.cols, rows: size.rows, ..Frame::default() }),
         };
         Ok((content, position))
     }
@@ -331,17 +293,11 @@ impl Daemon {
 
     pub fn restart(self: &Arc<Self>, id: SessionId) -> Result<()> {
         let (spec, conversation) = self.with(id, |session| {
-            session
-                .ended
-                .as_ref()
-                .context("the session is still running")?;
+            session.ended.as_ref().context("the session is still running")?;
             anyhow::Ok((session.spec.clone(), session.conversation.clone()))
         })??;
         // The user asked for this, so even a command we would not repeat runs.
-        let command = match (
-            spec.kind,
-            agents::restore(&spec.command, conversation.as_deref()),
-        ) {
+        let command = match (spec.kind, agents::restore(&spec.command, conversation.as_deref())) {
             (Kind::Terminal, Restore::Run(command)) => command,
             _ => spec.command,
         };
@@ -351,9 +307,9 @@ impl Daemon {
     }
 
     fn restore(self: &Arc<Self>, id: SessionId) {
-        let Ok((spec, conversation)) = self.with(id, |session| {
-            (session.spec.clone(), session.conversation.clone())
-        }) else {
+        let Ok((spec, conversation)) =
+            self.with(id, |session| (session.spec.clone(), session.conversation.clone()))
+        else {
             return;
         };
         let restore = match spec.kind {
@@ -386,9 +342,8 @@ impl Daemon {
             bail!("the daemon is stopping");
         }
         let environment = self.environment.get();
-        let (kind, cwd, size) = self.with(id, |session| {
-            (session.spec.kind, session.spec.cwd.clone(), session.size)
-        })?;
+        let (kind, cwd, size) =
+            self.with(id, |session| (session.spec.kind, session.spec.cwd.clone(), session.size))?;
         let program = find_program(&command[0], environment, &cwd)?;
         if kind == Kind::Terminal {
             let extra = agents::reporting_arguments(&command, &self.exe);
@@ -399,13 +354,7 @@ impl Daemon {
         if let Ok(dir) = std::env::var(DIR_VARIABLE) {
             extra.push((DIR_VARIABLE, dir));
         }
-        let launch = Launch {
-            command: &command,
-            cwd: &cwd,
-            environment,
-            extra: &extra,
-            size,
-        };
+        let launch = Launch { command: &command, cwd: &cwd, environment, extra: &extra, size };
 
         let (generation, old) = self.with(id, |session| {
             session.generation += 1;
@@ -454,20 +403,13 @@ impl Daemon {
 
     fn with<T>(&self, id: SessionId, act: impl FnOnce(&mut Session) -> T) -> Result<T> {
         let mut sessions = lock(&self.sessions);
-        let session = sessions
-            .all
-            .get_mut(&id)
-            .with_context(|| format!("no session {id}"))?;
+        let session = sessions.all.get_mut(&id).with_context(|| format!("no session {id}"))?;
         Ok(act(session))
     }
 
     /// Like [`Self::with`], for news from a program that may have been replaced.
     fn hear<T>(&self, id: SessionId, from: u64, act: impl FnOnce(&mut Session) -> T) -> Option<T> {
-        self.with(id, |session| {
-            (session.generation == from).then(|| act(session))
-        })
-        .ok()
-        .flatten()
+        self.with(id, |session| (session.generation == from).then(|| act(session))).ok().flatten()
     }
 
     fn running(&self, id: SessionId) -> Result<Program> {
@@ -475,10 +417,7 @@ impl Daemon {
             if session.ended.is_some() {
                 bail!("the session has ended");
             }
-            session
-                .program
-                .clone()
-                .context("the session is still starting")
+            session.program.clone().context("the session is still starting")
         })?
     }
 
@@ -498,8 +437,10 @@ impl Daemon {
 
     fn terminal_event(self: &Arc<Self>, id: SessionId, from: u64, event: TerminalEvent) {
         match event {
-            TerminalEvent::Output => {
-                self.look.raise();
+            TerminalEvent::Output { first } => {
+                if first {
+                    self.look.raise();
+                }
                 self.clients.content_changed(id);
             }
             TerminalEvent::Title(title) => {
@@ -526,9 +467,7 @@ impl Daemon {
                 self.hear(id, from, |session| session.tracker.set(state));
             }
             AcpEvent::Conversation(conversation) => {
-                self.hear(id, from, |session| {
-                    session.conversation = Some(conversation)
-                });
+                self.hear(id, from, |session| session.conversation = Some(conversation));
                 self.save();
             }
             AcpEvent::Unattended(unattended) => {
@@ -558,14 +497,36 @@ impl Daemon {
         });
     }
 
+    fn trim_terminals(&self) -> Option<Instant> {
+        let terminals: Vec<Arc<Terminal>> = {
+            let sessions = lock(&self.sessions);
+            let programs = sessions.all.values().filter_map(|session| session.program.as_ref());
+            let terminal = |program: &Program| match program {
+                Program::Terminal(terminal) => Some(terminal.clone()),
+                Program::Acp(_) => None,
+            };
+            programs.filter_map(terminal).collect()
+        };
+        let mut again = None;
+        let mut freed = false;
+        for terminal in terminals {
+            match terminal.trim() {
+                Trim::Nothing => {}
+                Trim::Done => freed = true,
+                Trim::At(at) => again = again.into_iter().chain([at]).min(),
+            }
+        }
+        if freed {
+            platform::release_memory();
+        }
+        again
+    }
+
     /// Returns when to look again.
     fn read_screens(&self) -> Option<Instant> {
         let terminals: Vec<_> = {
             let sessions = lock(&self.sessions);
-            let live = sessions
-                .all
-                .iter()
-                .filter(|(_, session)| session.ended.is_none());
+            let live = sessions.all.iter().filter(|(_, session)| session.ended.is_none());
             live.filter_map(|(id, session)| match &session.program {
                 Some(Program::Terminal(terminal))
                     if terminal.changed.swap(false, Ordering::AcqRel)
@@ -577,7 +538,7 @@ impl Daemon {
             })
             .collect()
         };
-        let mut again: Option<Instant> = None;
+        let mut again = self.trim_terminals();
         let mut changed = false;
         for (id, generation, terminal) in terminals {
             let Some((own, known, title)) = self.hear(id, generation, |session| {
@@ -586,11 +547,7 @@ impl Daemon {
             }) else {
                 continue;
             };
-            let foreground = if own.is_some() {
-                None
-            } else {
-                look_up(&terminal, known)
-            };
+            let foreground = if own.is_some() { None } else { look_up(&terminal, known) };
             let agent = own.or(foreground.and_then(|foreground| foreground.agent));
             let reading = agent.map(|agent| self.detector.read(agent, &title, &terminal.screen()));
             self.hear(id, generation, |session| {
@@ -668,11 +625,7 @@ impl Daemon {
     /// Enter would answer an open question, which only the user may do.
     fn refuse_if_asking(&self, id: SessionId, terminal: &Terminal) -> Result<()> {
         let (state, agent, title) = self.with(id, |session| {
-            (
-                session.tracker.state,
-                session.agent,
-                session.raw_title.clone(),
-            )
+            (session.tracker.state, session.agent, session.raw_title.clone())
         })?;
         let asks = |agent| {
             self.detector.read(agent, &title, &terminal.screen()) == Reading::State(State::NeedsYou)
@@ -733,6 +686,8 @@ impl Daemon {
             std::thread::spawn(move || {
                 std::thread::sleep(GRACE);
                 program.kill();
+                drop(program);
+                platform::release_memory();
             });
         }
         Ok(())
@@ -746,10 +701,7 @@ impl Daemon {
         self.save();
         let programs: Vec<Program> = {
             let sessions = lock(&self.sessions);
-            let live = sessions
-                .all
-                .values()
-                .filter(|session| session.ended.is_none());
+            let live = sessions.all.values().filter(|session| session.ended.is_none());
             live.filter_map(|session| session.program.clone()).collect()
         };
         programs.iter().for_each(Program::hang_up);
@@ -774,10 +726,7 @@ impl Daemon {
                     .as_ref()
                     .is_some_and(|ended| ended.earlier || ended.at.elapsed() >= ENDING_IS_FINAL),
             };
-            Saved {
-                last_id: sessions.last_id,
-                sessions: sessions.all.iter().map(save).collect(),
-            }
+            Saved { last_id: sessions.last_id, sessions: sessions.all.iter().map(save).collect() }
         };
         if let Err(error) = store::save(&self.paths.sessions(), &saved) {
             crate::log(format_args!("could not save the sessions: {error:#}"));
@@ -821,25 +770,16 @@ fn look_up(terminal: &Terminal, known: Option<Foreground>) -> Option<Foreground>
 }
 
 fn find_program(name: &str, environment: &Environment, cwd: &Path) -> Result<String> {
-    let path = environment
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("PATH"));
+    let path = environment.iter().find(|(name, _)| name.eq_ignore_ascii_case("PATH"));
     let found = which::which_in(name, path.map(|(_, value)| value), cwd)
         .ok()
         .with_context(|| format!("{name} was not found"))?;
-    Ok(found
-        .to_str()
-        .context("the program's path is not valid text")?
-        .to_owned())
+    Ok(found.to_str().context("the program's path is not valid text")?.to_owned())
 }
 
 fn check_size(size: TerminalSize) -> Result<()> {
     if !(2..=1000).contains(&size.cols) || !(1..=1000).contains(&size.rows) {
-        bail!(
-            "{} by {} is not a usable terminal size",
-            size.cols,
-            size.rows
-        );
+        bail!("{} by {} is not a usable terminal size", size.cols, size.rows);
     }
     Ok(())
 }
@@ -847,11 +787,7 @@ fn check_size(size: TerminalSize) -> Result<()> {
 /// Removes the symbol that agents put first and animate, and anything that
 /// could upset where the title is shown.
 fn clean_title(raw: &str) -> Option<String> {
-    let clean: String = raw
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(MAX_TITLE)
-        .collect();
+    let clean: String = raw.chars().filter(|c| !c.is_control()).take(MAX_TITLE).collect();
     let clean = clean.trim();
     let clean = match clean.split_once(' ') {
         Some((first, rest))
@@ -872,14 +808,8 @@ mod tests {
 
     #[test]
     fn titles_lose_their_animation() {
-        assert_eq!(
-            clean_title("◐ Fix greeting").as_deref(),
-            Some("Fix greeting")
-        );
-        assert_eq!(
-            clean_title("~/src \x1b[31mx").as_deref(),
-            Some("~/src [31mx")
-        );
+        assert_eq!(clean_title("◐ Fix greeting").as_deref(), Some("Fix greeting"));
+        assert_eq!(clean_title("~/src \x1b[31mx").as_deref(), Some("~/src [31mx"));
         assert_eq!(clean_title("日 本").as_deref(), Some("日 本"));
         assert_eq!(clean_title("  "), None);
     }

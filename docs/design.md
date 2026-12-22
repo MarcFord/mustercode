@@ -160,6 +160,20 @@ and adapt Herdr's modules with attribution, rather than depending on it.
   approvals can be answered in the inbox.
 - Our own agent, if we build one, connects through ACP like any other.
 
+## Lean and fast
+
+The owner's guiding principle. `AGENTS.md` has the rules that follow from it.
+
+- **History.** The terminal library stores 24 bytes for each cell, even blank
+  ones, so 10,000 lines of 100 columns take 24 MB. We move lines to our own store as
+  soon as they scroll off. It keeps only text and styles, and compresses them
+  with LZ4 once the terminal is quiet.
+- **Screens.** The library sets aside 1,000 rows whenever a terminal scrolls or
+  grows. We replace its grid with one that has only the rows needed.
+- **Updates.** Clients get only the lines that changed, at most every 15 ms.
+- **Freed memory** goes back to the system. On Linux we have to ask for that.
+  We tried mimalloc: it used about ten times more memory and was no faster.
+
 ## Main screen (Proposed)
 
 - **Left:** projects, with their tasks and each task's state. Must stay

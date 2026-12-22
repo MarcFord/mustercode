@@ -11,19 +11,24 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-alacritty_terminal = "0.26"
+alacritty_terminal = { version = "0.26", default-features = false }
 anyhow.workspace = true
 ctrlc = { version = "3.5", features = ["termination"] }
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
+memchr = "2"
 mustercode-protocol.workspace = true
 portable-pty = "0.9"
-regex = "1"
+regex-lite = "0.1"
 serde.workspace = true
 serde_json.workspace = true
-toml = "1"
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 which = "8"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [dev-dependencies]
 tempfile.workspace = true

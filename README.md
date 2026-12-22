@@ -34,7 +34,7 @@ that could repeat its effects.
 ## Develop
 
 `cargo test --workspace` runs everything, including tests that start real
-daemons in temporary directories. Rules for contributors, human or not, are in
+daemons in temporary directories. `scripts/measure.sh` measures memory and speed. Rules for contributors, human or not, are in
 [AGENTS.md](AGENTS.md). [docs/platforms.md](docs/platforms.md) lists what each
 operating system still lacks.
 

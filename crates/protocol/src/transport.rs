@@ -46,13 +46,7 @@ mod tests {
 
     #[test]
     fn messages_survive_the_trip() {
-        let call = Call {
-            id: 7,
-            request: Request::Prompt {
-                session: 1,
-                text: "a\nb".into(),
-            },
-        };
+        let call = Call { id: 7, request: Request::Prompt { session: 1, text: "a\nb".into() } };
         let mut bytes = Vec::new();
         send(&mut bytes, &call).unwrap();
         assert_eq!(bytes.iter().filter(|b| **b == b'\n').count(), 1);

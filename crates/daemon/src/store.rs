@@ -37,10 +37,7 @@ pub fn load(path: &Path) -> Result<Saved> {
 }
 
 pub fn save(path: &Path, saved: &Saved) -> Result<()> {
-    Ok(platform::write_private(
-        path,
-        &serde_json::to_vec_pretty(saved)?,
-    )?)
+    Ok(platform::write_private(path, &serde_json::to_vec_pretty(saved)?)?)
 }
 
 #[cfg(test)]
@@ -67,20 +64,14 @@ mod tests {
             conversation: Some("abc".into()),
             ended: false,
         };
-        let saved = Saved {
-            last_id: 3,
-            sessions: vec![session],
-        };
+        let saved = Saved { last_id: 3, sessions: vec![session] };
         save(&path, &saved).unwrap();
         save(&path, &saved).unwrap();
         assert_eq!(load(&path).unwrap(), saved);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            assert_eq!(
-                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
         std::fs::write(&path, "{").unwrap();
         assert!(load(&path).is_err());

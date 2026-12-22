@@ -53,9 +53,7 @@ impl UserEnvironment {
     pub fn get(&self) -> &Environment {
         self.0.get_or_init(|| {
             let mut environment = from_login_shell().unwrap_or_else(|error| {
-                crate::log(format_args!(
-                    "using the daemon's own environment: {error:#}"
-                ));
+                crate::log(format_args!("using the daemon's own environment: {error:#}"));
                 current()
             });
             environment.retain(|name, _| !REMOVED.contains(&name.as_str()));
@@ -66,9 +64,7 @@ impl UserEnvironment {
 
 fn current() -> Environment {
     let lossy = |value: std::ffi::OsString| value.to_string_lossy().into_owned();
-    std::env::vars_os()
-        .map(|(name, value)| (lossy(name), lossy(value)))
-        .collect()
+    std::env::vars_os().map(|(name, value)| (lossy(name), lossy(value))).collect()
 }
 
 /// Run by the login shell.
@@ -80,20 +76,15 @@ pub fn print() -> Result<()> {
 
 fn from_login_shell() -> Result<Environment> {
     let exe = std::env::current_exe()?;
-    let exe = exe
-        .to_str()
-        .context("the program's path is not valid text")?;
+    let exe = exe.to_str().context("the program's path is not valid text")?;
     let Some(mut command) = platform::login_shell(exe, PRINT_COMMAND) else {
         return Ok(current());
     };
     for name in REMOVED {
         command.env_remove(name);
     }
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
+    let mut child =
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
     let mut stdout = child.stdout.take().context("no output")?;
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -116,10 +107,7 @@ fn from_login_shell() -> Result<Environment> {
     }
     std::thread::spawn(move || child.wait());
     let Ok(json) = json else {
-        bail!(
-            "the login shell gave no answer in {:.1?}",
-            started.elapsed()
-        );
+        bail!("the login shell gave no answer in {:.1?}", started.elapsed());
     };
     Ok(serde_json::from_str(&json)?)
 }

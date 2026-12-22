@@ -26,9 +26,7 @@ fn claude(arguments: &[String]) {
     };
     let settings: Value = serde_json::from_str(&after("--settings").unwrap()).unwrap();
     let hook = |event: &str| {
-        let command = settings["hooks"][event][0]["hooks"][0]["command"]
-            .as_str()
-            .unwrap();
+        let command = settings["hooks"][event][0]["hooks"][0]["command"].as_str().unwrap();
         let (program, argument) = command.rsplit_once(' ').unwrap();
         let mut child = Command::new(program.trim_matches('\''))
             .arg(argument)
@@ -45,10 +43,7 @@ fn claude(arguments: &[String]) {
         child.wait().unwrap();
     };
     print!("\x1b]0;\u{2733} Claude Code\x07");
-    println!(
-        "resumed: {}",
-        after("--resume").as_deref().unwrap_or("nothing")
-    );
+    println!("resumed: {}", after("--resume").as_deref().unwrap_or("nothing"));
     hook("SessionStart");
     println!("ready");
     let mut lines = stdin().lines().map_while(Result::ok);
@@ -68,11 +63,7 @@ fn claude(arguments: &[String]) {
 
 fn acp() {
     // Lets a test count how often it was started.
-    let mut starts = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("starts")
-        .unwrap();
+    let mut starts = OpenOptions::new().create(true).append(true).open("starts").unwrap();
     writeln!(starts, "started").unwrap();
     let send = |message: Value| {
         let mut out = std::io::stdout().lock();
@@ -129,9 +120,7 @@ fn acp() {
                 }));
             }
             None if id == 99 => {
-                let option = message["result"]["outcome"]["optionId"]
-                    .as_str()
-                    .unwrap_or("-");
+                let option = message["result"]["outcome"]["optionId"].as_str().unwrap_or("-");
                 update(json!({
                     "sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed",
                 }));

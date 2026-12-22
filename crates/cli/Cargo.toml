@@ -16,8 +16,8 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-clap = { version = "4.6", features = ["derive"] }
-crossterm = "0.29"
+clap = { version = "4.6", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }
+crossterm = { version = "0.29", default-features = false, features = ["bracketed-paste", "events", "windows"] }
 mustercode-daemon.workspace = true
 mustercode-protocol.workspace = true
 serde_json.workspace = true

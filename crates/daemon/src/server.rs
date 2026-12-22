@@ -46,10 +46,7 @@ pub fn run() -> Result<()> {
         move || stop(&daemon)
     })?;
     daemon.begin();
-    crate::log(format_args!(
-        "started, version {}",
-        env!("CARGO_PKG_VERSION")
-    ));
+    crate::log(format_args!("started, version {}", env!("CARGO_PKG_VERSION")));
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -65,14 +62,8 @@ pub fn run() -> Result<()> {
 }
 
 fn only_one(paths: &Paths) -> Result<File> {
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(paths.lock())?;
-    file.try_lock()
-        .ok()
-        .context("the daemon is already running")?;
+    let file = OpenOptions::new().write(true).create(true).truncate(false).open(paths.lock())?;
+    file.try_lock().ok().context("the daemon is already running")?;
     Ok(file)
 }
 
@@ -106,6 +97,8 @@ struct Pending {
 
 #[derive(Default)]
 struct Attachment {
+    /// The id of the request, which tells two attachments apart.
+    call: u64,
     changed: bool,
     position: Position,
 }
@@ -113,7 +106,7 @@ struct Attachment {
 struct Work {
     replies: VecDeque<ServerMessage>,
     sessions: bool,
-    content: Vec<(SessionId, Position)>,
+    content: Vec<(SessionId, u64, Position)>,
 }
 
 impl Clients {
@@ -125,11 +118,12 @@ impl Clients {
 
     pub fn content_changed(&self, session: SessionId) {
         for client in lock(&self.0).iter() {
-            client.update(|pending| {
-                if let Some(attachment) = pending.attached.get_mut(&session) {
-                    attachment.changed = true;
-                }
-            });
+            // Called for every piece of output, so wake nobody without need.
+            if let Some(attachment) = lock(&client.pending).attached.get_mut(&session)
+                && !std::mem::replace(&mut attachment.changed, true)
+            {
+                client.wake.notify_one();
+            }
         }
     }
 }
@@ -146,22 +140,16 @@ impl Client {
             !pending.closed
                 && pending.replies.is_empty()
                 && !pending.sessions_changed
-                && !pending
-                    .attached
-                    .values()
-                    .any(|attachment| attachment.changed)
+                && !pending.attached.values().any(|attachment| attachment.changed)
         };
         let mut pending = self.wake.wait_while(lock(&self.pending), idle).ok()?;
         if pending.closed {
             return None;
         }
-        let changed = pending
-            .attached
-            .iter_mut()
-            .filter(|(_, attachment)| attachment.changed);
+        let changed = pending.attached.iter_mut().filter(|(_, attachment)| attachment.changed);
         let content = changed.map(|(id, attachment)| {
             attachment.changed = false;
-            (*id, attachment.position)
+            (*id, attachment.call, std::mem::take(&mut attachment.position))
         });
         Some(Work {
             content: content.collect(),
@@ -188,9 +176,7 @@ fn serve(daemon: &Arc<Daemon>, stream: Stream) {
     if let Err(error) = read(daemon, &client, &stream) {
         // The error of a damaged message could quote what is in it.
         let _ = error;
-        crate::log(format_args!(
-            "disconnected a client that sent an invalid message"
-        ));
+        crate::log(format_args!("disconnected a client that sent an invalid message"));
     }
     client.update(|pending| pending.closed = true);
     let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -205,26 +191,22 @@ fn write(daemon: &Daemon, client: &Client, stream: &Stream) -> Result<()> {
             send(&mut output, &reply)?;
         }
         if work.sessions {
-            send(
-                &mut output,
-                &ServerMessage::Event(Event::Sessions(daemon.list())),
-            )?;
+            send(&mut output, &ServerMessage::Event(Event::Sessions(daemon.list())))?;
         }
         let limit = !work.content.is_empty();
-        for (session, position) in work.content {
+        for (session, call, position) in work.content {
             // It may have been closed in the meantime.
             let Ok((content, position)) = daemon.content(session, position) else {
                 continue;
             };
             client.update(|pending| {
-                if let Some(attachment) = pending.attached.get_mut(&session) {
+                if let Some(attachment) = pending.attached.get_mut(&session)
+                    && attachment.call == call
+                {
                     attachment.position = position;
                 }
             });
-            send(
-                &mut output,
-                &ServerMessage::Event(Event::Content { session, content }),
-            )?;
+            send(&mut output, &ServerMessage::Event(Event::Content { session, content }))?;
         }
         output.flush()?;
         if limit {
@@ -257,17 +239,15 @@ fn read(daemon: &Arc<Daemon>, client: &Client, stream: &Stream) -> Result<()> {
             }
             // Works for every version, or a new one could never replace an old one.
             Request::Shutdown if !greeted && caller.is_none() => {
-                handle(daemon, client, None, request)
+                handle(daemon, client, None, id, request)
             }
             _ if !greeted => bail!("the first message was not a greeting"),
-            _ => handle(daemon, client, caller, request),
+            _ => handle(daemon, client, caller, id, request),
         };
         let result = result.map_err(|error| format!("{error:#}"));
         let mut waiting = 0;
         client.update(|pending| {
-            pending
-                .replies
-                .push_back(ServerMessage::Reply { id, result });
+            pending.replies.push_back(ServerMessage::Reply { id, result });
             waiting = pending.replies.len();
         });
         if waiting > MAX_REPLIES {
@@ -282,6 +262,7 @@ fn handle(
     daemon: &Arc<Daemon>,
     client: &Client,
     caller: Option<SessionId>,
+    id: u64,
     request: Request,
 ) -> Result<Response> {
     if let Some(caller) = caller {
@@ -299,21 +280,14 @@ fn handle(
             return Ok(Response::Sessions(daemon.list()));
         }
         Request::Start { spec, size } => {
-            return Ok(Response::Started {
-                session: daemon.start(spec, size)?,
-            });
+            return Ok(Response::Started { session: daemon.start(spec, size)? });
         }
         Request::Read { session } => {
-            return Ok(Response::Content(
-                daemon.content(session, Position::default())?.0,
-            ));
+            return Ok(Response::Content(daemon.content(session, Position::default())?.0));
         }
         Request::Attach { session } => {
             daemon.content(session, Position::default())?;
-            let attachment = Attachment {
-                changed: true,
-                position: Position::default(),
-            };
+            let attachment = Attachment { call: id, changed: true, position: Position::default() };
             client.update(|pending| {
                 pending.attached.insert(session, attachment);
             });
@@ -327,11 +301,7 @@ fn handle(
         Request::Resize { session, size } => daemon.resize(session, size)?,
         Request::Scroll { session, lines } => daemon.scroll(session, lines)?,
         Request::Prompt { session, text } => daemon.prompt(session, text)?,
-        Request::Answer {
-            session,
-            request,
-            option,
-        } => daemon.answer(session, request, option)?,
+        Request::Answer { session, request, option } => daemon.answer(session, request, option)?,
         Request::Cancel { session } => daemon.cancel(session)?,
         Request::Seen { session } => daemon.seen(session)?,
         Request::Report { session, report } => daemon.report(session, report)?,

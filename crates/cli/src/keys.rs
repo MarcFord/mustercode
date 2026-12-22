@@ -48,11 +48,7 @@ pub fn encode(key: &KeyEvent, app_cursor: bool) -> Option<String> {
         KeyCode::PageDown => number(6),
         KeyCode::F(n @ 1..=4) => {
             let last = char::from(b'P' + n - 1);
-            if modifier == 1 {
-                format!("\x1bO{last}")
-            } else {
-                format!("\x1b[1;{modifier}{last}")
-            }
+            if modifier == 1 { format!("\x1bO{last}") } else { format!("\x1b[1;{modifier}{last}") }
         }
         KeyCode::F(n @ 5..=12) => number([15, 17, 18, 19, 20, 21, 23, 24][usize::from(n) - 5]),
         _ => return None,
@@ -92,11 +88,7 @@ mod tests {
             (KeyCode::F(12), KeyModifiers::SHIFT, false, "\x1b[24;2~"),
         ] {
             let key = KeyEvent::new(code, modifiers);
-            assert_eq!(
-                encode(&key, app_cursor).as_deref(),
-                Some(expected),
-                "{key:?}"
-            );
+            assert_eq!(encode(&key, app_cursor).as_deref(), Some(expected), "{key:?}");
         }
         assert!(is_detach(&KeyEvent::new(KeyCode::Char('5'), ctrl)));
     }

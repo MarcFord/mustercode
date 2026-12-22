@@ -13,8 +13,8 @@ use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand};
 use mustercode_daemon::{agents, environment, platform};
 use mustercode_protocol::{
-    Content, Event, Item, Kind, Outcome, Request, Response, SessionId, SessionInfo, SessionSpec,
-    State, TerminalSize, Transcript,
+    Content, Event, Item, Kind, Outcome, Request, Response, Screen, SessionId, SessionInfo,
+    SessionSpec, State, TerminalSize, Transcript,
 };
 
 use crate::client::Client;
@@ -75,20 +75,13 @@ enum Command {
         wait: bool,
     },
     /// Answer an agent's permission request. `read` shows the choices
-    Answer {
-        session: String,
-        request: u64,
-        option: String,
-    },
+    Answer { session: String, request: u64, option: String },
     /// Stop an ACP agent's current turn
     Cancel { session: String },
     /// Wait until an agent is not working, and print its state
     Wait { session: String },
     /// Name a session. Without a name, removes it
-    Rename {
-        session: String,
-        name: Option<String>,
-    },
+    Rename { session: String, name: Option<String> },
     /// Start an exited session again
     Restart { session: String },
     /// End a session's program and forget the session
@@ -111,10 +104,7 @@ enum DaemonCommand {
 }
 
 fn main() -> Result<()> {
-    match Cli::parse()
-        .command
-        .unwrap_or(Command::List { json: false })
-    {
+    match Cli::parse().command.unwrap_or(Command::List { json: false }) {
         Command::Daemon(command) => daemon(command),
         Command::List { json } => {
             let sessions = match Client::connect()? {
@@ -127,13 +117,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Command::New {
-            acp,
-            name,
-            cwd,
-            detach,
-            command,
-        } => {
+        Command::New { acp, name, cwd, detach, command } => {
             let cwd = std::path::absolute(cwd.unwrap_or(std::env::current_dir()?))?;
             let command = match command.is_empty() {
                 true if acp => bail!("give the agent's command"),
@@ -147,12 +131,7 @@ fn main() -> Result<()> {
             };
             let kind = if acp { Kind::Acp } else { Kind::Terminal };
             let mut client = Client::connect_or_start()?;
-            let spec = SessionSpec {
-                kind,
-                command,
-                cwd,
-                name,
-            };
+            let spec = SessionSpec { kind, command, cwd, name };
             let Response::Started { session } = client.call(Request::Start { spec, size })? else {
                 bail!("unexpected answer");
             };
@@ -174,20 +153,19 @@ fn main() -> Result<()> {
             };
             match content {
                 _ if json => println!("{}", serde_json::to_string_pretty(&content)?),
-                Content::Frame(frame) => println!("{}", frame.text().trim_end()),
+                Content::Frame(frame) => {
+                    let mut screen = Screen::default();
+                    screen.update(frame);
+                    println!("{}", screen.text().trim_end());
+                }
                 Content::Transcript(transcript) => print_transcript(&transcript),
             }
             Ok(())
         }
-        Command::Send { session, text } => act(&session, |session| Request::Input {
-            session,
-            data: text,
-        }),
-        Command::Prompt {
-            session,
-            mut text,
-            wait,
-        } => {
+        Command::Send { session, text } => {
+            act(&session, |session| Request::Input { session, data: text })
+        }
+        Command::Prompt { session, mut text, wait } => {
             if text == "-" {
                 text.clear();
                 std::io::stdin().read_to_string(&mut text)?;
@@ -196,10 +174,7 @@ fn main() -> Result<()> {
             if wait && before.kind == Kind::Terminal && before.agent.is_none() {
                 bail!("cannot tell when this program has finished");
             }
-            client.call(Request::Prompt {
-                session: before.id,
-                text,
-            })?;
+            client.call(Request::Prompt { session: before.id, text })?;
             if !wait {
                 return Ok(());
             }
@@ -210,15 +185,9 @@ fn main() -> Result<()> {
                 stopped || info.turns > before.turns || info.state == State::NeedsYou
             })
         }
-        Command::Answer {
-            session,
-            request,
-            option,
-        } => act(&session, |session| Request::Answer {
-            session,
-            request,
-            option,
-        }),
+        Command::Answer { session, request, option } => {
+            act(&session, |session| Request::Answer { session, request, option })
+        }
         Command::Cancel { session } => act(&session, |session| Request::Cancel { session }),
         Command::Wait { session } => {
             let (client, info) = find(&session)?;
@@ -258,11 +227,7 @@ fn daemon(command: DaemonCommand) -> Result<()> {
         DaemonCommand::Stop => {
             // Without a greeting, so that this also stops a different version.
             let greeted = client::own_session().is_some();
-            let client = if greeted {
-                Client::connect()?
-            } else {
-                Client::open()?
-            };
+            let client = if greeted { Client::connect()? } else { Client::open()? };
             let Some(mut client) = client else {
                 println!("not running");
                 return Ok(());
@@ -281,10 +246,7 @@ fn hook() -> Result<()> {
     let session = client::own_session().context("not in a session")?;
     let input = serde_json::from_reader(std::io::stdin().lock())?;
     let mut client = Client::connect()?.context("no daemon")?;
-    client.call(Request::Report {
-        session,
-        report: agents::report_from_hook(&input),
-    })?;
+    client.call(Request::Report { session, report: agents::report_from_hook(&input) })?;
     Ok(())
 }
 
@@ -315,9 +277,7 @@ fn find(wanted: &str) -> Result<(Client, SessionInfo)> {
     if let Some(info) = sessions.iter().find(|info| Some(info.id) == number) {
         return Ok((client, info.clone()));
     }
-    let mut named = sessions
-        .into_iter()
-        .filter(|info| info.name.as_deref() == Some(wanted));
+    let mut named = sessions.into_iter().filter(|info| info.name.as_deref() == Some(wanted));
     match (named.next(), named.next()) {
         (Some(info), None) => Ok((client, info)),
         (Some(_), Some(_)) => bail!("several sessions are named {wanted}; use the number"),
@@ -351,19 +311,12 @@ fn print_sessions(sessions: &[SessionInfo]) {
         println!("No sessions. Start one with `mustercode new claude`.");
         return;
     }
-    println!(
-        "{:>3}  {:<9}  {:<9}  {:<32}  DIRECTORY",
-        "ID", "STATE", "AGENT", "TITLE"
-    );
+    println!("{:>3}  {:<9}  {:<9}  {:<32}  DIRECTORY", "ID", "STATE", "AGENT", "TITLE");
     for info in sessions {
         let title: String = safe(&info.label()).chars().take(32).collect();
         let agent = info.agent.as_deref().unwrap_or("-");
         let cwd = safe(&info.cwd.to_string_lossy());
-        println!(
-            "{:>3}  {:<9}  {agent:<9}  {title:<32}  {cwd}",
-            info.id,
-            info.state.label()
-        );
+        println!("{:>3}  {:<9}  {agent:<9}  {title:<32}  {cwd}", info.id, info.state.label());
         if info.unattended == Some(true) {
             println!("     acts without asking");
         }
@@ -381,20 +334,10 @@ fn print_transcript(transcript: &Transcript) {
             Item::Thought(text) => format!("(thinking) {text}"),
             Item::Tool { title, status, .. } => format!("[{status}] {title}"),
             Item::Note(text) => format!("! {text}"),
-            Item::Permission {
-                request,
-                title,
-                options,
-                outcome,
-            } => match outcome {
+            Item::Permission { request, title, options, outcome } => match outcome {
                 Outcome::Waiting => {
-                    let options = options
-                        .iter()
-                        .map(|o| format!("\n    {}: {}", o.id, o.name));
-                    format!(
-                        "? request {request}: {title}{}",
-                        options.collect::<String>()
-                    )
+                    let options = options.iter().map(|o| format!("\n    {}: {}", o.id, o.name));
+                    format!("? request {request}: {title}{}", options.collect::<String>())
                 }
                 Outcome::Chosen(option) => format!("? {title}: {option}"),
                 Outcome::Cancelled => format!("? {title}: cancelled"),
@@ -406,7 +349,5 @@ fn print_transcript(transcript: &Transcript) {
 
 /// An agent's text must not be able to control the user's terminal.
 fn safe(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-        .collect()
+    text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
 }

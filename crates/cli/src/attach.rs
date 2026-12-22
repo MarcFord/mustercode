@@ -42,13 +42,7 @@ impl Screen {
 
 impl Drop for Screen {
     fn drop(&mut self) {
-        let _ = execute!(
-            stdout(),
-            ResetColor,
-            Show,
-            DisableBracketedPaste,
-            LeaveAlternateScreen
-        );
+        let _ = execute!(stdout(), ResetColor, Show, DisableBracketedPaste, LeaveAlternateScreen);
         let _ = terminal::disable_raw_mode();
     }
 }
@@ -65,10 +59,7 @@ pub fn attach(mut client: Client, session: SessionId) -> Result<&'static str> {
     let Response::Sessions(sessions) = client.call(Request::Watch)? else {
         bail!("unexpected answer");
     };
-    let info = sessions
-        .iter()
-        .find(|info| info.id == session)
-        .context("no such session")?;
+    let info = sessions.iter().find(|info| info.id == session).context("no such session")?;
     if info.kind == Kind::Acp {
         bail!("this agent has no terminal; use `read`, `prompt` and `answer`");
     }
@@ -76,20 +67,14 @@ pub fn attach(mut client: Client, session: SessionId) -> Result<&'static str> {
     let alive = info.state != State::Exited;
     let screen = Screen::enter()?;
     if alive {
-        client.call(Request::Resize {
-            session,
-            size: size()?,
-        })?;
+        client.call(Request::Resize { session, size: size()? })?;
     }
     client.call(Request::Attach { session })?;
     client.call(Request::Seen { session })?;
 
     let modes = Arc::new(Modes::default());
     let ending = Arc::new(Mutex::new(None));
-    let Client {
-        mut sender,
-        mut receiver,
-    } = client;
+    let Client { mut sender, mut receiver } = client;
     let keyboard = std::thread::spawn({
         let (modes, ending) = (modes.clone(), ending.clone());
         move || {
@@ -108,17 +93,13 @@ pub fn attach(mut client: Client, session: SessionId) -> Result<&'static str> {
             break result;
         }
         match event {
-            Ok(Event::Content {
-                content: Content::Frame(frame),
-                ..
-            }) => {
+            Ok(Event::Content { content: Content::Frame(frame), .. }) => {
                 modes.app_cursor.store(frame.app_cursor, Ordering::Relaxed);
-                modes
-                    .bracketed_paste
-                    .store(frame.bracketed_paste, Ordering::Relaxed);
+                modes.bracketed_paste.store(frame.bracketed_paste, Ordering::Relaxed);
                 modes.rows.store(frame.rows, Ordering::Relaxed);
-                draw(&frame, shown.as_ref())?;
-                shown = Some(frame);
+                let size = (frame.cols, frame.rows);
+                draw(&frame, shown != Some(size))?;
+                shown = Some(size);
             }
             Ok(Event::Content { .. }) => {}
             Ok(Event::Sessions(sessions)) => {
@@ -151,14 +132,12 @@ fn keyboard(sender: &mut Sender, session: SessionId, modes: &Modes) -> Result<()
                 }
                 let page = i32::from(modes.rows.load(Ordering::Relaxed)) / 2;
                 match key.code {
-                    KeyCode::PageUp if key.modifiers == KeyModifiers::SHIFT => Request::Scroll {
-                        session,
-                        lines: page,
-                    },
-                    KeyCode::PageDown if key.modifiers == KeyModifiers::SHIFT => Request::Scroll {
-                        session,
-                        lines: -page,
-                    },
+                    KeyCode::PageUp if key.modifiers == KeyModifiers::SHIFT => {
+                        Request::Scroll { session, lines: page }
+                    }
+                    KeyCode::PageDown if key.modifiers == KeyModifiers::SHIFT => {
+                        Request::Scroll { session, lines: -page }
+                    }
                     _ => {
                         match crate::keys::encode(&key, modes.app_cursor.load(Ordering::Relaxed)) {
                             Some(data) => Request::Input { session, data },
@@ -175,41 +154,31 @@ fn keyboard(sender: &mut Sender, session: SessionId, modes: &Modes) -> Result<()
                 };
                 Request::Input { session, data }
             }
-            event::Event::Resize(cols, rows) => Request::Resize {
-                session,
-                size: TerminalSize { cols, rows },
-            },
+            event::Event::Resize(cols, rows) => {
+                Request::Resize { session, size: TerminalSize { cols, rows } }
+            }
             _ => continue,
         };
         sender.send(request)?;
     }
 }
 
-/// Draws only the lines that changed.
-fn draw(frame: &Frame, shown: Option<&Frame>) -> Result<()> {
+/// The frame has only the lines that changed.
+fn draw(frame: &Frame, everything: bool) -> Result<()> {
     let mut out = std::io::BufWriter::new(stdout().lock());
-    let shown = shown.filter(|old| (old.cols, old.rows) == (frame.cols, frame.rows));
     queue!(out, BeginSynchronizedUpdate, Hide)?;
-    if shown.is_none() {
-        queue!(
-            out,
-            ResetColor,
-            SetAttribute(Attribute::Reset),
-            Clear(ClearType::All)
-        )?;
+    if everything {
+        queue!(out, ResetColor, SetAttribute(Attribute::Reset), Clear(ClearType::All))?;
     }
-    for (row, line) in frame.lines.iter().enumerate() {
-        if shown.is_some_and(|old| old.lines.get(row) == Some(line)) {
-            continue;
-        }
+    for (row, line) in &frame.lines {
         queue!(
             out,
-            MoveTo(0, row as u16),
+            MoveTo(0, *row),
             SetAttribute(Attribute::Reset),
             Clear(ClearType::CurrentLine)
         )?;
         for run in line {
-            queue!(out, MoveTo(run.col, row as u16))?;
+            queue!(out, MoveTo(run.col, *row))?;
             set_style(&mut out, &run.style)?;
             queue!(out, Print(&run.text), SetAttribute(Attribute::Reset))?;
         }
@@ -228,11 +197,7 @@ fn set_style(out: &mut impl std::io::Write, style: &Style) -> Result<()> {
         CellColor::Index(index) => Color::AnsiValue(index),
         CellColor::Rgb(r, g, b) => Color::Rgb { r, g, b },
     };
-    queue!(
-        out,
-        SetForegroundColor(color(style.fg)),
-        SetBackgroundColor(color(style.bg))
-    )?;
+    queue!(out, SetForegroundColor(color(style.fg)), SetBackgroundColor(color(style.bg)))?;
     for (on, attribute) in [
         (style.bold, Attribute::Bold),
         (style.dim, Attribute::Dim),

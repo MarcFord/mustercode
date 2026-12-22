@@ -42,14 +42,9 @@ impl Client {
         let Ok(stream) = connect(&Paths::find()?.socket()) else {
             return Ok(None);
         };
-        let receiver = Receiver {
-            reader: BufReader::new(stream.try_clone()?),
-            events: VecDeque::new(),
-        };
-        Ok(Some(Self {
-            sender: Sender { stream, last_id: 0 },
-            receiver,
-        }))
+        let receiver =
+            Receiver { reader: BufReader::new(stream.try_clone()?), events: VecDeque::new() };
+        Ok(Some(Self { sender: Sender { stream, last_id: 0 }, receiver }))
     }
 
     /// Connects to a daemon that is already running.
@@ -57,10 +52,7 @@ impl Client {
         let Some(mut client) = Self::open()? else {
             return Ok(None);
         };
-        client.call(Request::Hello {
-            protocol: PROTOCOL,
-            session: own_session(),
-        })?;
+        client.call(Request::Hello { protocol: PROTOCOL, session: own_session() })?;
         Ok(Some(client))
     }
 
@@ -72,15 +64,12 @@ impl Client {
         mustercode_daemon::start_detached()?;
         let deadline = Instant::now() + START_TIMEOUT;
         while Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(2));
             if let Some(client) = Self::connect()? {
                 return Ok(client);
             }
         }
-        bail!(
-            "the daemon did not start; see {}",
-            Paths::find()?.log().display()
-        )
+        bail!("the daemon did not start; see {}", Paths::find()?.log().display())
     }
 
     pub fn call(&mut self, request: Request) -> Result<Response> {
@@ -101,16 +90,8 @@ impl Sender {
     pub fn send(&mut self, request: Request) -> Result<u64> {
         self.last_id += 1;
         let mut line = Vec::new();
-        send(
-            &mut line,
-            &Call {
-                id: self.last_id,
-                request,
-            },
-        )?;
-        self.stream
-            .write_all(&line)
-            .context("the daemon has stopped")?;
+        send(&mut line, &Call { id: self.last_id, request })?;
+        self.stream.write_all(&line).context("the daemon has stopped")?;
         Ok(self.last_id)
     }
 }

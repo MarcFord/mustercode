@@ -20,6 +20,20 @@ Do not start stage 2 until the owner approves it.
 - Set `MUSTERCODE_DIR` to a temporary directory when running the program by
   hand, or it uses the developer's own sessions.
 
+## Lean and fast
+
+Low memory use and speed guide every decision. This is why we use Rust.
+
+- Measure before and after a change that can matter: `scripts/measure.sh` for
+  the whole program, and the ignored `speed` tests for single steps. Say in the
+  commit what changed. Undo what does not help.
+- Doing nothing costs nothing: no polling, and no timers while idle.
+- Give memory back when a session goes quiet or closes.
+- Send clients only what changed. A slow client must not cost memory.
+- Add a dependency only if it earns its size, and turn off unused features.
+- Keep it portable: prefer an improvement that works on all three systems.
+- Do not lose output, claim a wrong state or weaken security to be faster.
+
 ## Product rules
 
 - Agents and tasks are the main screen. The editor is one keystroke or click away.

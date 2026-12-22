@@ -16,39 +16,20 @@ const AGENTS: &[(&str, &[&str])] = &[
     ("opencode", &["--session"]),
 ];
 
-const SHELLS: &[&str] = &[
-    "bash",
-    "cmd",
-    "dash",
-    "fish",
-    "ksh",
-    "nu",
-    "powershell",
-    "pwsh",
-    "sh",
-    "zsh",
-];
+const SHELLS: &[&str] =
+    &["bash", "cmd", "dash", "fish", "ksh", "nu", "powershell", "pwsh", "sh", "zsh"];
 
 /// Programs that run an agent given as their first argument.
-const INTERPRETERS: &[&str] = &[
-    "bun", "deno", "env", "node", "python", "python3", "bash", "sh",
-];
+const INTERPRETERS: &[&str] = &["bun", "deno", "env", "node", "python", "python3", "bash", "sh"];
 
 pub fn program(word: &str) -> &str {
-    Path::new(word)
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or_default()
+    Path::new(word).file_stem().and_then(|stem| stem.to_str()).unwrap_or_default()
 }
 
 /// The agent a command runs, if it is one we know.
 pub fn identify(command: &[String]) -> Option<&'static str> {
-    let known = |word: &String| {
-        AGENTS
-            .iter()
-            .map(|(name, _)| *name)
-            .find(|name| *name == program(word))
-    };
+    let known =
+        |word: &String| AGENTS.iter().map(|(name, _)| *name).find(|name| *name == program(word));
     let first = command.first()?;
     known(first).or_else(|| {
         let interpreted = INTERPRETERS.contains(&program(first));
@@ -74,10 +55,7 @@ pub fn restore(command: &[String], conversation: Option<&str>) -> Restore {
     let agent = AGENTS.iter().find(|(name, _)| *name == program(first));
     if let (Some((_, resume)), Some(conversation)) = (agent, conversation) {
         let resume = resume.iter().map(|word| word.to_string());
-        let words = [first.clone()]
-            .into_iter()
-            .chain(resume)
-            .chain([conversation.to_owned()]);
+        let words = [first.clone()].into_iter().chain(resume).chain([conversation.to_owned()]);
         return Restore::Run(words.collect());
     }
     let shell = SHELLS.contains(&program(first).trim_start_matches('-'));
@@ -89,9 +67,7 @@ pub fn restore(command: &[String], conversation: Option<&str>) -> Restore {
 
 /// Extra arguments that make an agent report its state to us.
 pub fn reporting_arguments(command: &[String], exe: &str) -> Vec<String> {
-    let is_claude = command
-        .first()
-        .is_some_and(|first| program(first) == "claude");
+    let is_claude = command.first().is_some_and(|first| program(first) == "claude");
     let has_settings = command.iter().any(|word| word.starts_with("--settings"));
     // Commands such as "claude mcp" take no settings.
     let plain = command.get(1).is_none_or(|word| word.starts_with('-'));
@@ -99,24 +75,12 @@ pub fn reporting_arguments(command: &[String], exe: &str) -> Vec<String> {
         return vec![];
     }
     // Hooks run in a POSIX shell on every platform, which reads "\" as an escape.
-    let exe = if cfg!(windows) {
-        exe.replace('\\', "/")
-    } else {
-        exe.to_owned()
-    };
+    let exe = if cfg!(windows) { exe.replace('\\', "/") } else { exe.to_owned() };
     let command = format!("'{}' {HOOK_COMMAND}", exe.replace('\'', r"'\''"));
     let hook = json!([{ "hooks": [{ "type": "command", "command": command, "timeout": 5 }] }]);
-    let events = [
-        "SessionStart",
-        "UserPromptSubmit",
-        "PermissionRequest",
-        "PostToolUse",
-        "Stop",
-    ];
-    let hooks: serde_json::Map<_, _> = events
-        .iter()
-        .map(|event| (event.to_string(), hook.clone()))
-        .collect();
+    let events = ["SessionStart", "UserPromptSubmit", "PermissionRequest", "PostToolUse", "Stop"];
+    let hooks: serde_json::Map<_, _> =
+        events.iter().map(|event| (event.to_string(), hook.clone())).collect();
     vec!["--settings".into(), json!({ "hooks": hooks }).to_string()]
 }
 
@@ -132,9 +96,7 @@ pub fn report_from_hook(input: &Value) -> Report {
         _ => None,
     };
     // Before the first prompt there is no conversation that could be resumed.
-    let conversation = (event != "SessionStart")
-        .then(|| input["session_id"].as_str())
-        .flatten();
+    let conversation = (event != "SessionStart").then(|| input["session_id"].as_str()).flatten();
     Report {
         state,
         conversation: conversation.map(Into::into),
@@ -180,14 +142,8 @@ mod tests {
         let run = |line: &str| Restore::Run(words(line));
         assert_eq!(restore(&words("zsh"), None), run("zsh"));
         assert_eq!(restore(&words("claude"), None), run("claude"));
-        assert_eq!(
-            restore(&words("claude --model x"), Some("abc")),
-            run("claude --resume abc")
-        );
-        assert_eq!(
-            restore(&words("codex"), Some("abc")),
-            run("codex resume abc")
-        );
+        assert_eq!(restore(&words("claude --model x"), Some("abc")), run("claude --resume abc"));
+        assert_eq!(restore(&words("codex"), Some("abc")), run("codex resume abc"));
         for line in ["make deploy", "bash deploy.sh", "claude delete-everything"] {
             assert_eq!(restore(&words(line), None), Restore::Leave, "{line}");
         }

@@ -72,10 +72,7 @@ enum Call {
 impl Inner {
     fn push(&mut self, item: Item) {
         self.version += 1;
-        self.items.push(Versioned {
-            version: self.version,
-            item,
-        });
+        self.items.push(Versioned { version: self.version, item });
     }
 
     /// Changes the newest item that `change` accepts.
@@ -180,10 +177,7 @@ impl Acp {
                 this.alive.store(false, Ordering::Release);
                 // A program the agent left running can hold its error output open.
                 std::thread::sleep(std::time::Duration::from_millis(100));
-                let error = last_error
-                    .is_finished()
-                    .then(|| last_error.join().ok())
-                    .flatten();
+                let error = last_error.is_finished().then(|| last_error.join().ok()).flatten();
                 (this.notify)(AcpEvent::Exited(code, error.flatten()));
             }
         });
@@ -193,21 +187,9 @@ impl Acp {
     /// Items changed after `version`, and the current version.
     pub fn changes(&self, version: u64) -> (Transcript, u64) {
         let inner = lock(&self.inner);
-        let changed = inner
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| item.version > version);
-        let changes = changed
-            .map(|(index, item)| (index, item.item.clone()))
-            .collect();
-        (
-            Transcript {
-                len: inner.items.len(),
-                changes,
-            },
-            inner.version,
-        )
+        let changed = inner.items.iter().enumerate().filter(|(_, item)| item.version > version);
+        let changes = changed.map(|(index, item)| (index, item.item.clone())).collect();
+        (Transcript { len: inner.items.len(), changes }, inner.version)
     }
 
     /// Sends the prompt, after the current turn if there is one.
@@ -243,22 +225,16 @@ impl Acp {
             if !offered {
                 bail!("there is no such request or option");
             }
-            let rpc_id = inner
-                .permissions
-                .remove(&request)
-                .context("already answered")?;
+            let rpc_id = inner.permissions.remove(&request).context("already answered")?;
             settle(&mut inner, request, Outcome::Chosen(option.clone()));
             (rpc_id, !inner.permissions.is_empty())
         };
-        self.reply(
-            rpc_id,
-            json!({ "outcome": { "outcome": "selected", "optionId": option } }),
-        )?;
+        // Before the reply, because the agent can finish right after it.
         if !waiting {
             (self.notify)(AcpEvent::State(State::Working));
         }
         (self.notify)(AcpEvent::Items);
-        Ok(())
+        self.reply(rpc_id, json!({ "outcome": { "outcome": "selected", "optionId": option } }))
     }
 
     /// Stops the current turn and forgets prompts that have not started.
@@ -270,13 +246,7 @@ impl Acp {
             for request in waiting.keys() {
                 settle(&mut inner, *request, Outcome::Cancelled);
             }
-            (
-                inner
-                    .conversation
-                    .clone()
-                    .context("the agent has not started")?,
-                waiting,
-            )
+            (inner.conversation.clone().context("the agent has not started")?, waiting)
         };
         self.write(json!({
             "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": conversation },
@@ -320,9 +290,7 @@ impl Acp {
 
     fn write(&self, message: Value) -> Result<()> {
         let mut stdin = lock(&self.stdin);
-        writeln!(stdin, "{message}")
-            .and_then(|()| stdin.flush())
-            .context("the agent has ended")
+        writeln!(stdin, "{message}").and_then(|()| stdin.flush()).context("the agent has ended")
     }
 
     fn handle(&self, message: &Value) -> Result<()> {
@@ -350,33 +318,19 @@ impl Acp {
         let mut inner = lock(&self.inner);
         let call = text(&params["toolCall"]["toolCallId"]);
         // The request may leave out what an earlier update already said.
-        let title = params["toolCall"]["title"]
-            .as_str()
-            .map(str::to_owned)
-            .or_else(|| {
-                inner
-                    .items
-                    .iter()
-                    .rev()
-                    .find_map(|versioned| match &versioned.item {
-                        Item::Tool {
-                            call: known, title, ..
-                        } if known == call => Some(title.clone()),
-                        _ => None,
-                    })
-            });
+        let title = params["toolCall"]["title"].as_str().map(str::to_owned).or_else(|| {
+            inner.items.iter().rev().find_map(|versioned| match &versioned.item {
+                Item::Tool { call: known, title, .. } if known == call => Some(title.clone()),
+                _ => None,
+            })
+        });
         inner.next_id += 1;
         let request = inner.next_id;
         inner.permissions.insert(request, rpc_id);
         inner.push(Item::Permission {
             request,
             title: title.unwrap_or_else(|| "Use a tool".into()),
-            options: params["options"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(option)
-                .collect(),
+            options: params["options"].as_array().into_iter().flatten().map(option).collect(),
             outcome: Outcome::Waiting,
         });
         drop(inner);
@@ -385,19 +339,14 @@ impl Acp {
     }
 
     fn answered(&self, message: &Value) -> Result<()> {
-        let call = message["id"]
-            .as_u64()
-            .and_then(|id| lock(&self.inner).calls.remove(&id));
+        let call = message["id"].as_u64().and_then(|id| lock(&self.inner).calls.remove(&id));
         let Some(call) = call else { return Ok(()) };
         let error = message.get("error").filter(|error| !error.is_null());
         let result = &message["result"];
         match (call, error) {
             (Call::Initialize, None) => {
                 if result["protocolVersion"] != 1 {
-                    bail!(
-                        "the agent speaks ACP version {}, not 1",
-                        result["protocolVersion"]
-                    );
+                    bail!("the agent speaks ACP version {}, not 1", result["protocolVersion"]);
                 }
                 let can_load = result["agentCapabilities"]["loadSession"] == true;
                 match self.resume.clone() {
@@ -444,11 +393,7 @@ impl Acp {
     }
 
     fn new_conversation(&self) -> Result<()> {
-        self.request(
-            Call::New,
-            "session/new",
-            json!({ "cwd": self.cwd, "mcpServers": [] }),
-        )
+        self.request(Call::New, "session/new", json!({ "cwd": self.cwd, "mcpServers": [] }))
     }
 
     fn ready(&self, conversation: String, result: &Value) -> Result<()> {
@@ -483,11 +428,7 @@ impl Acp {
                 let new_title = update["title"].as_str();
                 let new_status = update["status"].as_str();
                 let known = inner.change(|item| match item {
-                    Item::Tool {
-                        call,
-                        title,
-                        status,
-                    } if call == id => {
+                    Item::Tool { call, title, status } if call == id => {
                         if let Some(new) = new_title {
                             *title = new.into();
                         }
@@ -521,11 +462,7 @@ impl Acp {
 
 fn settle(inner: &mut Inner, request: u64, result: Outcome) {
     inner.change(|item| match item {
-        Item::Permission {
-            request: r,
-            outcome,
-            ..
-        } if *r == request => {
+        Item::Permission { request: r, outcome, .. } if *r == request => {
             *outcome = result.clone();
             true
         }

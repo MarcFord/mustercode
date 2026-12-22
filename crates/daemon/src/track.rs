@@ -24,12 +24,7 @@ pub struct Tracker {
 
 impl Default for Tracker {
     fn default() -> Self {
-        Self {
-            state: State::Unknown,
-            turns: 0,
-            reporting: false,
-            candidate: None,
-        }
+        Self { state: State::Unknown, turns: 0, reporting: false, candidate: None }
     }
 }
 
@@ -49,10 +44,7 @@ impl Tracker {
 
     /// The agent ended, or another program took its place.
     pub fn reset(&mut self) {
-        *self = Self {
-            turns: self.turns,
-            ..Self::default()
-        };
+        *self = Self { turns: self.turns, ..Self::default() };
     }
 
     pub fn seen(&mut self) {

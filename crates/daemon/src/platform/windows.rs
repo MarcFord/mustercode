@@ -26,7 +26,19 @@ pub fn private_file(path: &Path) -> io::Result<File> {
     File::create(path)
 }
 
+/// Starts the command without a console, and apart from the caller's streams.
 pub fn detach(command: &mut Command) {
+    use windows_sys::Win32::{
+        Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation},
+        System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
+    };
+    // A child gets every handle that can be inherited, even when its own
+    // streams are set. The daemon would then hold our output open, and whoever
+    // reads it would wait for as long as the daemon runs.
+    for stream in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: both accept any handle, and fail for one that is not valid.
+        unsafe { SetHandleInformation(GetStdHandle(stream), HANDLE_FLAG_INHERIT, 0) };
+    }
     command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
 }
 
@@ -64,6 +76,9 @@ pub fn command_line(_pid: u32) -> Option<Vec<String>> {
 pub fn login_shell(_program: &str, _argument: &str) -> Option<Command> {
     None
 }
+
+/// Not known to help here.
+pub fn release_memory() {}
 
 pub fn default_shell() -> String {
     std::env::var("COMSPEC").unwrap_or("cmd.exe".into())

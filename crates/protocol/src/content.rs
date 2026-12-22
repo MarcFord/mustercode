@@ -7,7 +7,7 @@ pub enum Content {
     Transcript(Transcript),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Color {
     #[default]
     Default,
@@ -15,7 +15,7 @@ pub enum Color {
     Rgb(u8, u8, u8),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Style {
     #[serde(skip_serializing_if = "is_default")]
@@ -42,7 +42,7 @@ fn is_default<T: Default + PartialEq>(value: &T) -> bool {
 
 /// Cells that share a style. A character that is wide, or that has combining
 /// marks, is always its own run, so a client can place every run by column.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Run {
     pub col: u16,
     /// Columns covered.
@@ -55,11 +55,13 @@ pub struct Run {
 pub type Line = Vec<Run>;
 
 /// What a terminal shows. Blank unstyled cells are left out.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Frame {
     pub cols: u16,
     pub rows: u16,
-    pub lines: Vec<Line>,
+    /// Rows that are new or changed since the last message. All of them, in
+    /// the first message and after a change of size.
+    pub lines: Vec<(u16, Line)>,
     /// Column and row, when visible.
     pub cursor: Option<(u16, u16)>,
     /// Lines scrolled up from the newest output.
@@ -72,7 +74,25 @@ pub struct Frame {
     pub bracketed_paste: bool,
 }
 
-impl Frame {
+/// Puts frames together. For clients.
+#[derive(Clone, Debug, Default)]
+pub struct Screen {
+    /// The latest frame. Its lines have been moved to `lines`.
+    pub frame: Frame,
+    pub lines: Vec<Line>,
+}
+
+impl Screen {
+    pub fn update(&mut self, mut frame: Frame) {
+        self.lines.resize_with(frame.rows.into(), Line::new);
+        for (row, line) in frame.lines.drain(..) {
+            if let Some(old) = self.lines.get_mut(usize::from(row)) {
+                *old = line;
+            }
+        }
+        self.frame = frame;
+    }
+
     /// The visible text, one line per row.
     pub fn text(&self) -> String {
         let mut out = String::new();
@@ -141,23 +161,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn frame_text_keeps_columns() {
-        let run = |col, width, text: &str| Run {
-            col,
-            width,
-            text: text.into(),
-            style: Style::default(),
-        };
-        let frame = Frame {
-            cols: 10,
-            rows: 2,
-            lines: vec![vec![run(2, 2, "日"), run(5, 2, "ab")], vec![]],
-            cursor: None,
-            offset: 0,
-            history: 0,
-            app_cursor: false,
-            bracketed_paste: false,
-        };
-        assert_eq!(frame.text(), "  日 ab\n\n");
+    fn screens_keep_columns_and_unchanged_lines() {
+        let run =
+            |col, width, text: &str| Run { col, width, text: text.into(), style: Style::default() };
+        let frame = |lines| Frame { cols: 10, rows: 2, lines, ..Frame::default() };
+        let mut screen = Screen::default();
+        screen.update(frame(vec![(0, vec![run(2, 2, "日"), run(5, 2, "ab")]), (1, vec![])]));
+        assert_eq!(screen.text(), "  日 ab\n\n");
+        screen.update(frame(vec![(1, vec![run(0, 1, "x")])]));
+        assert_eq!(screen.text(), "  日 ab\nx\n");
     }
 }
