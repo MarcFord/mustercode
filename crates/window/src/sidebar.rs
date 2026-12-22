@@ -52,9 +52,9 @@ impl Sidebar {
         let color =
             if count > 0 { state_color(State::NeedsYou, cx) } else { cx.theme().muted_foreground };
         let text = match count {
-            0 => "Nothing needs you".to_owned(),
-            1 => "1 agent needs you".to_owned(),
-            _ => format!("{count} agents need you"),
+            0 => "Inbox".to_owned(),
+            1 => "1 needs you".to_owned(),
+            _ => format!("{count} need you"),
         };
         let keys = key_text(if count > 0 { Command::NextNeedsYou } else { Command::Inbox });
         let theme = cx.theme();

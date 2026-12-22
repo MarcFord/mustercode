@@ -3,3 +3,7 @@ Mustercode
 This product includes state detection rules and the design of their format,
 adapted from Herdr (https://github.com/herdrdev/herdr), licensed under the
 Apache License 2.0. See crates/daemon/rules and crates/daemon/src/detect.rs.
+
+The themes in crates/window/themes use the colours of Tokyo Night
+(https://github.com/tokyo-night/tokyo-night-vscode-theme) by enkia, licensed
+under the MIT License.

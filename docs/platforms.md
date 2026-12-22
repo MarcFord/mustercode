@@ -1,7 +1,7 @@
 # Platform status
 
 What is different on each operating system, and what still has to be done.
-Platform code is in `crates/daemon/src/platform`.
+Platform code is in `crates/daemon/src/platform` and `crates/protocol/src/system`.
 
 | | Linux | macOS | Windows |
 | --- | --- | --- | --- |
@@ -10,9 +10,16 @@ Platform code is in `crates/daemon/src/platform`.
 | Socket | Unix socket, mode 0600 | Same | Unix socket in the user's private folder |
 | Agent started by hand in a shell is recognised | Yes | Written, not tested | **No** |
 | Ending a program | Hang-up signal, then kill | Same | `taskkill`, then forced |
+| Window used by hand | Yes, on Hyprland | Not yet | Not yet |
+| Notifications | `notify-send` | `osascript`, not tested | PowerShell, not tested |
 | Memory use measured | Yes | No | No |
 
 ## To do
+
+- **Linux: try the window on KDE and GNOME.** GNOME leaves the title bar to the
+  program. The code for that has not been used yet.
+- **All: try input methods**, such as for Japanese, in the terminal and composer.
+- **All: a click on a notification does not open the window yet.**
 
 - **Windows: recognise agents started inside a shell.** This needs a walk of the
   process tree. Until then such a session shows "unknown". Agents started with

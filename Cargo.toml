@@ -12,7 +12,7 @@ publish = false
 
 [workspace.dependencies]
 anyhow = "1"
-gpui-kit = { version = "=1.1.0", default-features = false, features = ["assets", "component", "gpui-pre", "x11"] }
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["assets", "component", "gpui-fast", "x11"] }
 mustercode-daemon = { path = "crates/daemon" }
 mustercode-protocol = { path = "crates/protocol" }
 serde = { version = "1", features = ["derive"] }

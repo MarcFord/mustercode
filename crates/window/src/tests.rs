@@ -143,6 +143,20 @@ fn only_what_is_shown_is_attached(cx: &mut TestAppContext) {
     assert!(asked.contains(&Request::Detach { session: 3 }));
 }
 
+/// The answer to the first request is older than an event that follows it.
+#[gpui_kit::test]
+fn an_older_overview_does_not_replace_a_newer_one(cx: &mut TestAppContext) {
+    let test = Test::new(Overview::default(), cx);
+    let watch = test.calls.try_iter().find(|call| call.request == Request::Watch).unwrap();
+    let old = Ok(Response::Overview(Overview::default()));
+    let new = ServerMessage::Event(Event::Overview(three()));
+    for message in [ServerMessage::Reply { id: watch.id, result: old }, new] {
+        test.messages.try_send(FromDaemon::Message(message)).ok().unwrap();
+    }
+    cx.run_until_parked();
+    assert_eq!(*cx.read(|cx| test.workspace.read(cx).overview.clone()), three());
+}
+
 #[gpui_kit::test]
 fn keys_reach_the_terminal(cx: &mut TestAppContext) {
     let test = Test::new(three(), cx);

@@ -158,7 +158,7 @@ impl Workspace {
         self.panes.clear();
         self.pane_events.clear();
         self.problem = None;
-        self.watch(cx);
+        self.link.send(Request::Watch);
         self.ask_agents(cx);
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(message) = messages.recv().await {
@@ -175,14 +175,6 @@ impl Workspace {
             }
         })
         .detach();
-    }
-
-    fn watch(&self, cx: &mut Context<Self>) {
-        let this = cx.weak_entity();
-        self.link.ask(Request::Watch, move |answer, window, cx| {
-            let Response::Overview(overview) = answer else { return };
-            let _ = this.update(cx, |this, cx| this.set_overview(overview, window, cx));
-        });
     }
 
     fn ask_agents(&self, cx: &mut Context<Self>) {
@@ -212,6 +204,8 @@ impl Workspace {
             FromDaemon::Message(ServerMessage::Reply { id, result }) => {
                 let then = self.link.answered(id);
                 match result {
+                    // Now, because a newer one can come right after it.
+                    Ok(Response::Overview(overview)) => self.set_overview(overview, window, cx),
                     // It may use the workspace, which is in use here.
                     Ok(answer) => {
                         if let Some(then) = then {

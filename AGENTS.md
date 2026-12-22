@@ -15,6 +15,7 @@ the window, is being built. `docs/platforms.md` lists what each system lacks.
 
 - `cargo test --workspace`: all tests. End-to-end tests are in `crates/cli/tests`.
 - `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all`
+- `scripts/measure-window.sh`: the window against its budget in `docs/design.md`.
 - `cargo deny check`: licences and known vulnerabilities.
 - Set `MUSTERCODE_DIR` to a temporary directory when running the program by
   hand, or it uses the developer's own sessions.
@@ -39,7 +40,8 @@ Low memory use and speed guide every decision. This is why we use Rust.
 - Any CLI agent must work in a plain terminal. ACP adds to that and never
   replaces it. Never require a specific AI vendor.
 - Closing the window never stops an agent.
-- Every action has a keyboard path and appears in the command palette.
+- Every action has a keyboard path and appears in the command palette. Add it to
+  the list in `crates/window/src/commands.rs`, which gives it both.
 - Never claim an agent state we are not sure of. Show "unknown".
 - No account, no telemetry, no service of ours. Network calls go only to
   services the user has set up or chosen.

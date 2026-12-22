@@ -173,6 +173,24 @@ The owner's guiding principle. `AGENTS.md` has the rules that follow from it.
 - **Updates.** Clients get only the lines that changed, at most every 15 ms.
 - **Freed memory** goes back to the system. On Linux we have to ask for that.
   We tried mimalloc: it used about ten times more memory and was no faster.
+- **Window.** It attaches only to the sessions it shows, and draws the sidebar
+  again only when that changes. When it falls behind, it stops reading and the
+  daemon sends just the latest state.
+- **Engine.** We use the GPUI Fast variant of the window library. On the same
+  machine it took 26 MB instead of 35 and opened in 240 ms instead of 295.
+
+**The window's budget (Proposed).** Measured with `scripts/measure-window.sh` on
+an i7-12700KF with an RTX 3060, at 1920x1080:
+
+| | Budget | Now |
+| --- | --- | --- |
+| Memory of its own | 40 MB | 26 MB |
+| Start until the first drawing | 300 ms | 240 ms |
+| Processor time while nothing happens | None | None after the start |
+| Processor time for 80 lines a second | 2% of a core | 1% |
+
+The graphics driver's libraries come on top: 87 MB in all, with shared memory
+counted in part. We cannot make those smaller.
 
 ## Main screen (Proposed)
 
