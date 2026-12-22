@@ -451,6 +451,10 @@ impl Review {
                         text.set_value("", window, cx);
                     }
                 });
+                // Its place is gone when nothing is left to commit.
+                if this.message.focus_handle(cx).is_focused(window) {
+                    this.focus(window, cx);
+                }
                 this.refresh(cx);
             });
         });

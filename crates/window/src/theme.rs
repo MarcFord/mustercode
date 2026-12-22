@@ -159,6 +159,40 @@ pub fn state_dot(state: State, cx: &App) -> Div {
 }
 
 impl Colors {
+    /// The colours of the editor and of code, in the form the library reads.
+    fn code(&self) -> toml::Table {
+        let quiet = mix(&self.foreground, &self.background, 0.5);
+        let line = mix(&self.lighter_background, &self.background, 0.5);
+        let mut code = toml::Table::new();
+        for (name, color) in [
+            ("editor.background", &self.background),
+            ("editor.foreground", &self.foreground),
+            ("editor.active_line.background", &line),
+            ("editor.line_number", &quiet),
+            ("editor.active_line_number", &self.foreground),
+        ] {
+            code.insert(name.into(), color.clone().into());
+        }
+        let mut syntax = toml::Table::new();
+        for (names, color) in [
+            (&["comment", "comment.doc"][..], &quiet),
+            (&["keyword", "preproc", "tag.doctype"], &self.magenta),
+            (&["string", "text.literal", "text.code.span"], &self.green),
+            (&["function", "title", "link_text"], &self.blue),
+            (&["type", "constructor", "enum", "string.escape", "string.regex"], &self.cyan),
+            (&["number", "boolean", "constant", "attribute"], &self.yellow),
+            (&["tag"], &self.red),
+        ] {
+            for name in names {
+                let mut style = toml::Table::new();
+                style.insert("color".into(), color.clone().into());
+                syntax.insert((*name).into(), style.into());
+            }
+        }
+        code.insert("syntax".into(), syntax.into());
+        code
+    }
+
     fn apply(&self, cx: &mut App) {
         let color = |hex: &str| Rgba::try_from(hex).map_or(hsla(0., 0., 0.5, 1.), Hsla::from);
         cx.set_global(Palette {
@@ -222,6 +256,7 @@ impl Colors {
         c.warning = set(&self.yellow);
         c.success = set(&self.green);
         c.info = set(&self.blue);
+        config.highlight = self.code().try_into().ok();
         let config = Rc::new(config);
         Theme::update(cx, |theme| theme.apply_config(&config));
     }
@@ -239,6 +274,19 @@ mod tests {
             let colors: Colors = toml::from_str(text).unwrap();
             assert!(Rgba::try_from(colors.background.as_str()).is_ok());
             assert_eq!(mix("#ffffff", "#000000", 0.5), "#808080");
+        }
+    }
+
+    #[test]
+    fn the_editor_has_the_colours_of_the_theme() {
+        for text in [TOKYO_NIGHT, TOKYO_NIGHT_DAY] {
+            let colors: Colors = toml::from_str(text).unwrap();
+            let mut config = ThemeConfig::default();
+            config.highlight = Some(colors.code().try_into().unwrap());
+            let style = config.highlight.unwrap();
+            let background = Hsla::from(Rgba::try_from(&*colors.background).unwrap());
+            assert_eq!(style.editor_background, Some(background));
+            assert!(style.syntax.style("keyword").is_some());
         }
     }
 }

@@ -429,7 +429,15 @@ fn a_commit_needs_a_message(cx: &mut TestAppContext) {
     test.type_text("Say two", cx);
     test.press(keys, cx);
     let commit = Request::Commit { task: 1, message: "Say two".into(), all: true };
-    assert!(test.asked().contains(&commit));
+    let call = test.calls.try_iter().find(|call| call.request == commit).unwrap();
+    // The place to write in is gone now, and the keys must still work.
+    test.message(ServerMessage::Reply { id: call.id, result: Ok(Response::Done) }, cx);
+    let asks = |request: &Request| matches!(request, Request::Changes { .. });
+    let clean = Changes { patch: PATCH.into(), ahead: 1, ..Changes::default() };
+    test.answer(asks, Response::Changes(clean), cx);
+    test.press("2", cx);
+    let request = Request::Changes { task: 1, against: Against::NotStaged };
+    assert!(test.asked().contains(&request));
 }
 
 #[gpui_kit::test]

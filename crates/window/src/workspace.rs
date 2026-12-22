@@ -120,6 +120,7 @@ pub struct Workspace {
     problem: Option<SharedString>,
     lost: bool,
     _activation: Subscription,
+    _lost_focus: Subscription,
 }
 
 impl Workspace {
@@ -161,6 +162,10 @@ impl Workspace {
                     this.look_again(window, cx);
                 }
                 cx.notify();
+            }),
+            // What had it is not shown any more. Without it, no key works.
+            _lost_focus: cx.on_focus_lost(window, |this, window, cx| {
+                this.focus_content(window, cx);
             }),
         };
         this.focus.focus(window, cx);
