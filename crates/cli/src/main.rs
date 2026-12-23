@@ -1,6 +1,7 @@
 //! The `mustercode` command: runs the daemon, and controls it from a terminal.
 
 mod attach;
+mod forge;
 mod keys;
 
 use std::{
@@ -12,9 +13,9 @@ use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand};
 use mustercode_daemon::{agents, environment, platform};
 use mustercode_protocol::{
-    Against, Client, Content, Event, Item, Kind, Leftover, Outcome, Overview, Request, Response,
-    Screen, SessionId, SessionInfo, SessionSpec, State, TaskId, TerminalSize, Transcript,
-    own_session,
+    Against, CheckState, Client, Content, Event, Item, Kind, Leftover, Outcome, Overview, Proposal,
+    Request, Response, Screen, Search, SessionId, SessionInfo, SessionSpec, State, TaskId,
+    TerminalSize, TopicId, TopicKind, Transcript, own_session,
 };
 
 /// Run and watch many coding agents. Without a command, lists the sessions.
@@ -60,6 +61,13 @@ enum Command {
         /// Let it work in this folder, not in a worktree of its own
         #[arg(long)]
         here: bool,
+        /// Start a task about this issue, which becomes the draft of its prompt
+        #[arg(long, value_name = "NUMBER", conflicts_with_all = ["here", "with"])]
+        issue: Option<u64>,
+        /// Start a task with the commits of this merge or pull request
+        #[arg(long, visible_alias = "pr", value_name = "NUMBER",
+              conflicts_with_all = ["here", "with", "issue"])]
+        mr: Option<u64>,
         /// Do not attach
         #[arg(long, short)]
         detach: bool,
@@ -138,10 +146,62 @@ enum Command {
         #[arg(long)]
         discard: bool,
     },
+    /// List this project's issues on GitHub or GitLab
+    Issues {
+        #[command(flatten)]
+        search: SearchArguments,
+    },
+    /// Print an issue and its comments
+    Issue { number: u64 },
+    /// List this project's merge or pull requests
+    #[command(visible_alias = "prs")]
+    Mrs {
+        #[command(flatten)]
+        search: SearchArguments,
+    },
+    /// Print a merge or pull request, its pipeline and its comments
+    #[command(visible_alias = "pr")]
+    Mr { number: u64 },
+    /// Push a task's branch and open a merge or pull request for it
+    Propose {
+        task: TaskId,
+        /// [default: from the issue or the commits]
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(long)]
+        draft: bool,
+    },
+    /// Send a task's new commits to the server
+    Push { task: TaskId },
+    /// Print the newest pipeline, and fail if it failed
+    Pipeline {
+        /// [default: the project's default branch]
+        #[arg(long)]
+        branch: Option<String>,
+    },
+    /// Print the end of a job's log. `mr` and `pipeline` show its number
+    Log { job: String },
+    /// List the pages of this project's wiki, or print one
+    Wiki { page: Option<String> },
     #[command(name = agents::HOOK_COMMAND, hide = true)]
     Hook,
     #[command(name = environment::PRINT_COMMAND, hide = true)]
     PrintEnvironment,
+}
+
+#[derive(clap::Args)]
+struct SearchArguments {
+    /// Only those that contain this
+    #[arg(default_value = "")]
+    contains: String,
+    /// The closed ones
+    #[arg(long)]
+    closed: bool,
+    /// Only those assigned to you
+    #[arg(long)]
+    mine: bool,
 }
 
 #[derive(Subcommand)]
@@ -169,7 +229,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Command::New { acp, name, cwd, with, worktree, here, detach, command } => {
+        Command::New { acp, name, cwd, with, worktree, here, issue, mr, detach, command } => {
             let cwd = std::path::absolute(cwd.unwrap_or(std::env::current_dir()?))?;
             let command = match command.is_empty() {
                 true if acp => bail!("give the agent's command"),
@@ -187,7 +247,8 @@ fn main() -> Result<()> {
             let worktree = worktree || (agent && !here);
             let mut client = Client::connect_or_start(&std::env::current_exe()?)?;
             let spec = SessionSpec { kind, command, cwd, name, task };
-            let start = Request::Start { spec, size, worktree };
+            let topic = issue.map(TopicId::issue).or(mr.map(TopicId::merge));
+            let start = Request::Start { spec, size, worktree, topic };
             let Response::Started { session } = client.call(start)? else {
                 bail!("unexpected answer");
             };
@@ -321,6 +382,62 @@ fn main() -> Result<()> {
                 .context("not closed; --keep leaves its files, and --discard removes them")
                 .map(drop)
         }
+        Command::Issues { search } => topics(TopicKind::Issue, search),
+        Command::Mrs { search } => topics(TopicKind::Merge, search),
+        Command::Issue { number } => topic(TopicId::issue(number)),
+        Command::Mr { number } => topic(TopicId::merge(number)),
+        Command::Propose { task, title, text, draft } => {
+            let suggested = match ask(Request::Proposal { task })? {
+                Response::Proposal(proposal) => proposal,
+                Response::Topic(found) => bail!("the task has {found} already"),
+                _ => bail!("unexpected answer"),
+            };
+            let proposal = Proposal {
+                title: title.unwrap_or(suggested.title),
+                text: text.unwrap_or(suggested.text),
+            };
+            let Response::Topic(made) = ask(Request::Propose { task, proposal, draft })? else {
+                bail!("unexpected answer");
+            };
+            println!("{made}");
+            Ok(())
+        }
+        Command::Push { task } => ask(Request::Push { task }).map(drop),
+        Command::Pipeline { branch } => {
+            let project = std::env::current_dir()?;
+            let Response::Checks(checks) = ask(Request::Checks { project, branch })? else {
+                bail!("unexpected answer");
+            };
+            forge::print_checks(&checks);
+            match checks.state {
+                Some(CheckState::Failed) => bail!("the pipeline failed"),
+                _ => Ok(()),
+            }
+        }
+        Command::Log { job } => {
+            let project = std::env::current_dir()?;
+            let Response::Text(log) = ask(Request::CheckLog { project, check: job })? else {
+                bail!("unexpected answer");
+            };
+            print!("{}", safe(&log));
+            Ok(())
+        }
+        Command::Wiki { page } => {
+            let project = std::env::current_dir()?;
+            let Response::Wiki(wiki) = ask(Request::Wiki { project })? else {
+                bail!("unexpected answer");
+            };
+            let Some(page) = page else {
+                wiki.pages.iter().for_each(|page| println!("{}", safe(page)));
+                return Ok(());
+            };
+            let is = |name: &&String| {
+                **name == page || name.rsplit_once('.').is_some_and(|(name, _)| name == page)
+            };
+            let name = wiki.pages.iter().find(is).context("the wiki has no such page")?;
+            print!("{}", safe(&std::fs::read_to_string(wiki.folder.join(name))?));
+            Ok(())
+        }
         Command::Hook => {
             // An agent must never fail or wait because of us.
             let _ = hook();
@@ -381,6 +498,25 @@ fn show(client: Client, session: SessionId) -> Result<()> {
 
 fn ask(request: Request) -> Result<Response> {
     Client::connect()?.context("the daemon is not running")?.call(request)
+}
+
+fn topics(kind: TopicKind, search: SearchArguments) -> Result<()> {
+    let SearchArguments { contains, closed, mine } = search;
+    let (project, search) = (std::env::current_dir()?, Search { contains, closed, mine });
+    let Response::Topics(topics) = ask(Request::Topics { project, kind, search })? else {
+        bail!("unexpected answer");
+    };
+    forge::print_topics(&topics);
+    Ok(())
+}
+
+fn topic(topic: TopicId) -> Result<()> {
+    let project = std::env::current_dir()?;
+    let Response::Discussion(found) = ask(Request::Topic { project, topic })? else {
+        bail!("unexpected answer");
+    };
+    forge::print_discussion(&found);
+    Ok(())
 }
 
 fn act(session: &str, request: impl FnOnce(SessionId) -> Request) -> Result<()> {

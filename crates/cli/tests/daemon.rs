@@ -9,8 +9,9 @@ use std::{
 };
 
 use mustercode_protocol::{
-    Against, Call, Changes, Comment, Content, DIR_VARIABLE, Leftover, Overview, PROTOCOL, Request,
-    Response, Review, SESSION_VARIABLE, ServerMessage, SessionInfo, State, connect, receive, send,
+    About, Against, Call, Changes, CheckState, Comment, Content, DIR_VARIABLE, Leftover, Overview,
+    PROTOCOL, Request, Response, Review, SESSION_VARIABLE, ServerMessage, SessionInfo, Standing,
+    State, connect, receive, send,
 };
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -140,6 +141,13 @@ impl Daemon {
         command.env_remove(SESSION_VARIABLE).stdin(Stdio::null());
         // Without the developer's settings for git.
         command.env("GIT_CONFIG_GLOBAL", self.path().join("gitconfig"));
+        // Where a test puts programs. A login shell sets a path of its own.
+        let programs = self.path().join("programs");
+        if programs.exists() {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let all = std::iter::once(programs).chain(std::env::split_paths(&path));
+            command.env("PATH", std::env::join_paths(all).unwrap()).env("HOME", self.path());
+        }
         // Not the developer's own shell, which can be slow and noisy.
         if cfg!(unix) {
             command.env("SHELL", "/bin/sh");
@@ -688,4 +696,237 @@ fn comments_go_to_the_agent_as_one_prompt() {
     assert!(daemon.run(&["history", "--all"]).contains("`a.txt`, line 2\n   > 2\n   Spell it"));
     let left = daemon.overview().tasks[0].review.clone();
     assert_eq!((left.comments, left.accepted), (vec![], vec![7]));
+}
+
+impl Daemon {
+    /// Puts a project on a server that is a folder, with stand-ins for `gh` and
+    /// `glab` that give these answers.
+    fn on_forge(&self, address: &str, answers: serde_json::Value) -> PathBuf {
+        let project = self.repository();
+        let server = self.path().join("server");
+        for name in ["b.git", "b.wiki.git"] {
+            let bare = server.join("a").join(name);
+            std::fs::create_dir_all(&bare).unwrap();
+            self.git(&bare, &["init", "--quiet", "--bare", "--initial-branch=main"]);
+        }
+        let root = server.to_str().unwrap().replace('\\', "/");
+        let settings = self.path().join("gitconfig");
+        let old = std::fs::read_to_string(&settings).unwrap();
+        let more = format!("[url \"{root}/\"]\ninsteadOf = {address}\n");
+        std::fs::write(settings, old + &more).unwrap();
+        self.git(&project, &["remote", "add", "origin", &format!("{address}a/b.git")]);
+        self.git(&project, &["push", "--quiet", "--set-upstream", "origin", "main"]);
+
+        let programs = self.path().join("programs");
+        std::fs::create_dir_all(&programs).unwrap();
+        for name in ["gh", "glab"] {
+            let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+            std::fs::copy(self.fake("tool"), programs.join(file)).unwrap();
+        }
+        let line = format!("PATH='{}':\"$PATH\"\nexport PATH\n", programs.display());
+        std::fs::write(self.path().join(".profile"), line).unwrap();
+        std::fs::write(programs.join("forge.json"), answers.to_string()).unwrap();
+        let config = self.path().join("config.toml");
+        let old = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(config, format!("pipeline_interval = 1\n{old}")).unwrap();
+        project
+    }
+
+    fn forge_log(&self) -> String {
+        std::fs::read_to_string(self.path().join("programs/forge.log")).unwrap_or_default()
+    }
+
+    /// Runs the command line tool in a folder.
+    fn run_in(&self, folder: &Path, arguments: &[&str]) -> String {
+        let mut command = self.command(arguments);
+        command.current_dir(folder);
+        let output = finish(command, arguments);
+        assert!(output.status.success(), "{arguments:?}: {}", text(&output.stderr));
+        text(&output.stdout)
+    }
+}
+
+fn github(fields: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({ "data": { "repository": fields } })
+}
+
+#[test]
+fn an_issue_becomes_a_task_and_then_a_pull_request() {
+    use serde_json::json;
+    let daemon = Daemon::new();
+    let issue = json!({ "number": 12, "title": "Greet the user", "state": "OPEN", "url": "u",
+        "author": { "login": "ann" }, "createdAt": "2026-01-01T00:00:00Z", "body": "Say hello.",
+        "labels": { "nodes": [] }, "comments": { "totalCount": 0, "nodes": [] } });
+    let failed = json!({ "state": "OPEN", "headRefOid": "x", "commits": { "nodes": [
+        { "commit": { "statusCheckRollup": { "state": "FAILURE" } } }] } });
+    let answers = json!([
+        ["issue(number", github(json!({ "issue": issue }))],
+        ["issues(first", github(json!({ "issues": { "nodes": [issue] } }))],
+        ["pullRequests(first", github(json!({ "pullRequests": { "nodes": [] } }))],
+        ["pullRequest(number", github(json!({ "pullRequest": failed }))],
+        ["repos/a/b/pulls", { "number": 30 }],
+        ["actions/jobs/7/logs", "\u{1b}[31mfirst\u{1b}[0m\nlast\n"],
+    ]);
+    let project = daemon.on_forge("https://github.com/", answers);
+    let claude = daemon.fake("claude");
+    daemon.run(&["daemon", "start"]);
+    assert!(daemon.run_in(&project, &["issues"]).contains("#12  Greet the user  ann"));
+
+    let cwd = project.to_str().unwrap();
+    daemon.run(&["new", "--issue", "12", "--cwd", cwd, "--", &claude]);
+    let task = daemon.overview().tasks.remove(0);
+    let tree = task.worktree.clone().unwrap();
+    assert_eq!((task.issue, task.name.as_deref()), (Some(12), Some("#12 Greet the user")));
+    assert_eq!(tree.branch, "mustercode/12-greet-the-user");
+    // The user decides what the agent is told.
+    let draft = daemon.ask(&mut daemon.client(), Request::Draft { session: 1 });
+    let expected = "Work on issue #12: Greet the user\nu\n\n> Say hello.\n";
+    assert_eq!(draft, Response::Text(expected.into()));
+    assert_eq!(daemon.info("1").turns, 0);
+
+    std::fs::write(tree.path.join("a.txt"), "hello\n").unwrap();
+    assert!(daemon.refused(&["propose", "1"]).contains("commit the changes first"));
+    daemon.run(&["commit", "1", "-m", "Say hello"]);
+    assert_eq!(daemon.forge_log(), "");
+    assert_eq!(daemon.run(&["propose", "1"]), "!30");
+    let log = daemon.forge_log();
+    let sent: serde_json::Value = serde_json::from_str(&log[log.find('{').unwrap()..]).unwrap();
+    let expected = json!({ "title": "Greet the user", "body": "Closes #12", "draft": false,
+        "head": "mustercode/12-greet-the-user", "base": "main" });
+    assert_eq!(sent, expected);
+    let server = daemon.path().join("server/a/b.git");
+    assert_eq!(daemon.git(&server, &["show", &format!("{}:a.txt", tree.branch)]), "hello");
+
+    let merge = daemon.until("the pipeline", || {
+        let merge = daemon.overview().tasks[0].merge.clone().unwrap();
+        (merge.checks == Some(CheckState::Failed)).then_some(merge)
+    });
+    assert_eq!((merge.number, merge.standing), (30, Standing::Open));
+    if cfg!(unix) {
+        let told = daemon.path().join("told");
+        daemon.until("the message", || {
+            let told = std::fs::read_to_string(&told).ok()?;
+            told.contains("#12 Greet the user · project|Pipeline: failed").then_some(())
+        });
+    }
+    let about = About::Check { id: "7".into(), name: "test".into() };
+    let brief =
+        daemon.ask(&mut daemon.client(), Request::Brief { project: project.clone(), about });
+    assert!(matches!(brief, Response::Text(text) if text.ends_with("```\nfirst\nlast\n```\n")));
+
+    // More work goes to the same place, and nothing is lost by closing.
+    std::fs::write(tree.path.join("a.txt"), "hello!\n").unwrap();
+    daemon.run(&["commit", "1", "-m", "Say it louder"]);
+    daemon.run(&["push", "1"]);
+    assert_eq!(daemon.git(&server, &["show", &format!("{}:a.txt", tree.branch)]), "hello!");
+    daemon.run(&["finish", "1"]);
+    assert!(!tree.path.exists());
+}
+
+#[test]
+fn a_merge_request_is_reviewed_in_a_worktree() {
+    use serde_json::json;
+    let daemon = Daemon::new();
+    let project = daemon.on_forge("https://gitlab.com/", json!([]));
+    // Someone else's branch, while main went on.
+    daemon.git(&project, &["switch", "--quiet", "--create", "theirs"]);
+    std::fs::write(project.join("a.txt"), "one\n2\n").unwrap();
+    daemon.git(&project, &["commit", "--quiet", "--all", "--message=number"]);
+    let commit = daemon.git(&project, &["rev-parse", "HEAD"]);
+    daemon.git(&project, &["push", "--quiet", "origin", "theirs:refs/merge-requests/5/head"]);
+    daemon.git(&project, &["switch", "--quiet", "main"]);
+    daemon.git(&project, &["branch", "--quiet", "-D", "theirs"]);
+    std::fs::write(project.join("new"), "x\n").unwrap();
+    daemon.git(&project, &["add", "."]);
+    daemon.git(&project, &["commit", "--quiet", "--message=main goes on"]);
+    daemon.git(&project, &["push", "--quiet", "origin", "main"]);
+
+    let merge = json!({ "iid": 5, "title": "Use a number", "state": "opened", "sha": commit,
+        "source_branch": "theirs", "target_branch": "main", "author": { "username": "bob" },
+        "source_project_id": 1, "target_project_id": 1, "description": "",
+        "diff_refs": { "base_sha": "b", "start_sha": "s", "head_sha": commit } });
+    let answers = json!([
+        ["merge_requests/5/discussions?", []],
+        ["merge_requests/5/discussions", {}],
+        ["merge_requests/5/approvals", {}],
+        ["merge_requests/5", merge],
+        ["projects/a%2Fb", { "default_branch": "main" }],
+    ]);
+    std::fs::write(daemon.path().join("programs/forge.json"), answers.to_string()).unwrap();
+    let cwd = project.to_str().unwrap();
+    daemon.run(&["new", "--mr", "5", "--cwd", cwd, "--", shell()]);
+    let task = daemon.overview().tasks.remove(0);
+    assert_eq!(task.worktree.as_ref().unwrap().base, "origin/main");
+    let changes = daemon.changes(1);
+    assert!(changes.patch.contains("+2") && !changes.patch.contains("new"), "{}", changes.patch);
+    assert_eq!((changes.ahead, changes.behind), (1, 1));
+    assert!(daemon.refused(&["new", "--mr", "5", "--cwd", cwd]).contains("task 1 is about it"));
+
+    let comment = |line, quote: &str, text: &str| Comment {
+        path: "a.txt".into(),
+        line,
+        old: false,
+        quote: quote.into(),
+        text: text.into(),
+    };
+    let comments = vec![comment(1, "one", "Keep"), comment(2, "2", "Why?")];
+    let mut client = daemon.client();
+    let review = Review { comments, accepted: vec![] };
+    daemon.ask(&mut client, Request::SetReview { task: 1, review });
+    daemon.ask(&mut client, Request::SendReview { task: 1 });
+    let log = daemon.forge_log();
+    let positions: Vec<_> = log
+        .lines()
+        .map(|line| {
+            let sent = &line[line.find('{').unwrap()..];
+            let sent: serde_json::Value = serde_json::from_str(sent).unwrap();
+            (sent["body"].clone(), sent["position"]["old_line"].clone())
+        })
+        .collect();
+    assert_eq!(positions, [(json!("Keep"), json!(1)), (json!("Why?"), json!(null))]);
+    assert_eq!(daemon.overview().tasks[0].review.comments, []);
+
+    // What is pushed goes to their branch.
+    let tree = task.worktree.unwrap();
+    std::fs::write(tree.path.join("a.txt"), "one\nzwei\n").unwrap();
+    daemon.run(&["commit", "1", "-m", "Another language"]);
+    daemon.run(&["push", "1"]);
+    let server = daemon.path().join("server/a/b.git");
+    assert_eq!(daemon.git(&server, &["show", "theirs:a.txt"]), "one\nzwei");
+    assert!(daemon.refused(&["land", "1"]).contains("on the server"));
+}
+
+#[test]
+fn a_wiki_is_edited_like_files() {
+    let daemon = Daemon::new();
+    let project = daemon.on_forge("https://github.com/", serde_json::json!([]));
+    let server = daemon.path().join("server/a/b.wiki.git");
+    let theirs = daemon.path().join("theirs");
+    daemon.git(daemon.path(), &["clone", "--quiet", server.to_str().unwrap(), "theirs"]);
+    let write = |name: &str, content: &str| {
+        std::fs::write(theirs.join(name), content).unwrap();
+        daemon.git(&theirs, &["add", "."]);
+        daemon.git(&theirs, &["commit", "--quiet", "--message=x"]);
+        daemon.git(&theirs, &["push", "--quiet", "origin", "HEAD:main"]);
+    };
+    write("Home.md", "# Home\n");
+    write("picture.png", "x");
+    daemon.run(&["daemon", "start"]);
+    assert_eq!(daemon.run_in(&project, &["wiki"]), "Home.md");
+    let wiki = || {
+        let request = Request::Wiki { project: project.clone() };
+        match daemon.ask(&mut daemon.client(), request) {
+            Response::Wiki(wiki) => wiki,
+            other => panic!("{other:?}"),
+        }
+    };
+    std::fs::write(wiki().folder.join("Home.md"), "# Welcome\n").unwrap();
+    write("Setup.md", "do this\n");
+    assert_eq!(wiki().edited, ["Home.md"]);
+    daemon.ask(&mut daemon.client(), Request::PublishWiki { project: project.clone() });
+    assert_eq!(daemon.git(&server, &["show", "main:Home.md"]), "# Welcome");
+    assert_eq!(daemon.git(&server, &["log", "-1", "--format=%s", "main"]), "Update Home");
+    let now = wiki();
+    assert_eq!((now.pages.len(), now.edited.len()), (2, 0));
+    assert_eq!(daemon.run_in(&project, &["wiki", "Setup"]), "do this");
 }

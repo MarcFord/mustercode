@@ -2,10 +2,11 @@
 //!
 //! Named `claude` it behaves like Claude Code in a terminal, hooks included.
 //! With the argument `acp` it speaks the Agent Client Protocol.
+//! Named `gh` or `glab` it answers with the files that a test put next to it.
 
 use std::{
     fs::OpenOptions,
-    io::{Write as _, stdin},
+    io::{Read as _, Write as _, stdin},
     process::{Command, Stdio},
 };
 
@@ -15,7 +16,34 @@ fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.first().map(String::as_str) {
         Some("acp") => acp(),
+        Some("api") => forge(&arguments),
         _ => claude(&arguments),
+    }
+}
+
+/// Finds the answer in `forge.json`: a list of what a request must contain, and
+/// its answer. Every request that changes something goes to `forge.log`.
+fn forge(arguments: &[String]) {
+    let mut input = String::new();
+    if arguments.iter().any(|argument| argument == "--input") {
+        stdin().read_to_string(&mut input).unwrap();
+    }
+    let folder = std::env::current_exe().unwrap().parent().unwrap().to_owned();
+    let answers = std::fs::read_to_string(folder.join("forge.json")).unwrap();
+    let answers: Vec<(String, Value)> = serde_json::from_str(&answers).unwrap();
+    let request = format!("{} {input}", arguments[1..].join(" "));
+    if !request.contains("--method GET") && !request.contains("query($") {
+        let mut log = OpenOptions::new();
+        let mut log = log.create(true).append(true).open(folder.join("forge.log")).unwrap();
+        writeln!(log, "{request}").unwrap();
+    }
+    match answers.iter().find(|(part, _)| request.contains(part)) {
+        Some((_, Value::String(text))) => print!("{text}"),
+        Some((_, answer)) => print!("{answer}"),
+        None => {
+            eprintln!("gh: Not Found (HTTP 404)");
+            std::process::exit(1);
+        }
     }
 }
 

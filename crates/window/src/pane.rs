@@ -9,7 +9,6 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         h_flex,
         input::{InputEvent, Textarea, TextareaState},
-        text::TextView,
         v_flex,
     },
     prelude::FluentBuilder as _,
@@ -25,6 +24,7 @@ use crate::{
     keys,
     link::Link,
     model::{is_agent, session_program},
+    page::markdown,
     terminal::{self, Grid, Selection, Shown},
     theme::state_color,
 };
@@ -198,6 +198,13 @@ impl Pane {
         self.draft_changed(cx);
         self.focus(window, cx);
         cx.notify();
+    }
+
+    /// Adds to what the user has written, which must not be lost.
+    pub fn add_prompt(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let old = self.composer.read(cx).value().trim_end().to_owned();
+        let text = if old.is_empty() { text } else { format!("{old}\n\n{text}") };
+        self.use_prompt(text, window, cx);
     }
 
     fn set_prompt(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -463,8 +470,7 @@ impl Pane {
         let muted = theme.muted_foreground;
         // Markdown from an agent. Nothing in it can load from the network,
         // because the window has no way to do so.
-        let text =
-            |text: &String| TextView::markdown(("text", index), text.clone()).selectable(true);
+        let text = |text: &String| markdown(("text", index), text.clone());
         let content = match self.items.get(index) {
             None => div().into_any_element(),
             Some(Item::User(prompt)) => {

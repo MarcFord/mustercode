@@ -14,7 +14,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use mustercode_protocol::{Overview, State, TaskId, TaskInfo};
+use mustercode_protocol::{Overview, Standing, State, TaskId, TaskInfo};
 
 use crate::{
     commands::{Command, Run, key_text},
@@ -89,6 +89,15 @@ impl Sidebar {
         }
         if has_agent {
             detail = format!("{} · {detail}", state_text(state));
+        }
+        if let Some(merge) = &task.merge {
+            let label = match (merge.standing, merge.checks) {
+                (Standing::Open | Standing::Draft, Some(checks)) => {
+                    format!("pipeline {}", checks.label())
+                }
+                _ => merge.standing.label().to_owned(),
+            };
+            detail = format!("!{} {label} · {detail}", merge.number);
         }
         let color = state_color(state, cx);
         let theme = cx.theme();

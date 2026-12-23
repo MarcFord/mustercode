@@ -297,8 +297,9 @@ fn handle(
             client.update(|pending| pending.watching = true);
             return Ok(Response::Overview(daemon.overview()));
         }
-        Request::Start { spec, size, worktree } => {
-            return Ok(Response::Started { session: daemon.start(spec, size, worktree)? });
+        Request::Start { spec, size, worktree, topic } => {
+            let session = daemon.start(spec, size, worktree, topic)?;
+            return Ok(Response::Started { session });
         }
         Request::Read { session } => {
             return Ok(Response::Content(daemon.content(session, Position::default())?.0));
@@ -346,6 +347,42 @@ fn handle(
         Request::Land { task } => daemon.land(task)?,
         Request::SetReview { task, review } => daemon.set_review(task, review)?,
         Request::SendComments { task, session } => daemon.send_comments(task, session)?,
+        Request::Topics { project, kind, search } => {
+            return Ok(Response::Topics(daemon.topics(&project, kind, &search)?));
+        }
+        Request::Topic { project, topic } => {
+            return Ok(Response::Discussion(Box::new(daemon.topic(&project, topic)?)));
+        }
+        Request::NewIssue { project, title, text } => {
+            return Ok(Response::Topic(daemon.new_issue(&project, &title, &text)?));
+        }
+        Request::ChangeTopic { project, topic, change } => {
+            daemon.change_topic(&project, topic, &change)?;
+        }
+        Request::Brief { project, about } => {
+            return Ok(Response::Text(daemon.brief(&project, &about)?));
+        }
+        Request::Proposal { task } => {
+            return Ok(match daemon.proposal(task)? {
+                Ok(found) => Response::Topic(found),
+                Err(proposal) => Response::Proposal(proposal),
+            });
+        }
+        Request::Propose { task, proposal, draft } => {
+            return Ok(Response::Topic(daemon.propose(task, &proposal, draft)?));
+        }
+        Request::Push { task } => daemon.push(task)?,
+        Request::SendReview { task } => daemon.send_review(task)?,
+        Request::Checks { project, branch } => {
+            return Ok(Response::Checks(daemon.checks(&project, branch.as_deref())?));
+        }
+        Request::CheckLog { project, check } => {
+            return Ok(Response::Text(daemon.check_log(&project, &check)?));
+        }
+        Request::RunCheck { project, check } => daemon.run_check(&project, &check)?,
+        Request::Pull { project } => daemon.pull(&project)?,
+        Request::Wiki { project } => return Ok(Response::Wiki(daemon.wiki(&project)?)),
+        Request::PublishWiki { project } => daemon.publish_wiki(&project)?,
         Request::OpenProject { path } => daemon.open_project(&path)?,
         Request::CloseProject { path } => daemon.close_project(&path)?,
         Request::Look { session } => {

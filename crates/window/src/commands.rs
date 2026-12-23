@@ -55,6 +55,32 @@ pub enum Command {
     KeepTheirs,
     KeepBoth,
     LandTask,
+    Issues,
+    MergeRequests,
+    TaskMerge,
+    TaskIssue,
+    NewIssue,
+    Push,
+    Pull,
+    Pipeline,
+    SendReview,
+    Wiki,
+    PublishWiki,
+    StartTopic,
+    WriteComment,
+    AnswerThread,
+    ResolveThread,
+    BriefThreads,
+    ShowLog,
+    BriefCheck,
+    RunCheck,
+    Approve,
+    Ready,
+    MergeTopic,
+    CloseTopic,
+    EditWiki,
+    Browse,
+    Refresh,
     Copy,
     Paste,
     Reconnect,
@@ -128,6 +154,37 @@ pub const COMMANDS: &[Entry] = &[
     (Command::KeepTheirs, "Conflict: keep the other branch's side", "", ""),
     (Command::KeepBoth, "Conflict: keep both sides", "", ""),
     (Command::LandTask, "Merge this task into its base branch", "", ""),
+    (Command::Issues, "Show the issues", "cmd-shift-i", "ctrl-shift-i"),
+    (Command::MergeRequests, "Show the merge requests", "cmd-shift-u", "ctrl-shift-u"),
+    (
+        Command::TaskMerge,
+        "Go to this task's merge request, or make one",
+        "cmd-shift-b",
+        "ctrl-shift-b",
+    ),
+    (Command::TaskIssue, "Go to this task's issue", "", ""),
+    (Command::NewIssue, "New issue", "", ""),
+    (Command::Push, "Push this task's commits", "", ""),
+    (Command::Pull, "Get what is new on the server into the project", "", ""),
+    (Command::Pipeline, "Show the project's pipeline", "", ""),
+    (Command::SendReview, "Review: put the comments on the merge request", "", ""),
+    (Command::Wiki, "Show the wiki", "", ""),
+    (Command::PublishWiki, "Publish the edited pages of the wiki", "", ""),
+    (Command::StartTopic, "Page: start a task about this", "", ""),
+    (Command::WriteComment, "Page: write a comment", "", ""),
+    (Command::AnswerThread, "Page: answer in a thread", "", ""),
+    (Command::ResolveThread, "Page: resolve a thread", "", ""),
+    (Command::BriefThreads, "Page: give the open threads to an agent", "", ""),
+    (Command::ShowLog, "Page: show a job's log", "", ""),
+    (Command::BriefCheck, "Page: give a failed job to an agent", "", ""),
+    (Command::RunCheck, "Page: run a job again", "", ""),
+    (Command::Approve, "Page: approve", "", ""),
+    (Command::Ready, "Page: end that this is a draft", "", ""),
+    (Command::MergeTopic, "Page: merge", "", ""),
+    (Command::CloseTopic, "Page: close, or open again", "", ""),
+    (Command::EditWiki, "Page: edit this page of the wiki", "", ""),
+    (Command::Browse, "Page: open in the browser", "", ""),
+    (Command::Refresh, "Page: load again", "", ""),
     (Command::Copy, "Copy", "cmd-c", "ctrl-shift-c"),
     (Command::Paste, "Paste", "cmd-v", "ctrl-shift-v"),
     (Command::Reconnect, "Connect to the daemon again", "", ""),
@@ -155,21 +212,45 @@ const REVIEW_KEYS: &[(Command, &str)] = &[
     (Command::KeepBoth, "b"),
 ];
 
+/// The same for a page about something on GitHub or GitLab.
+const PAGE_KEYS: &[(Command, &str)] = &[
+    (Command::StartTopic, "s"),
+    (Command::WriteComment, "c"),
+    (Command::AnswerThread, "t"),
+    (Command::ResolveThread, "v"),
+    (Command::BriefThreads, "g"),
+    (Command::ShowLog, "l"),
+    (Command::BriefCheck, "f"),
+    (Command::RunCheck, "j"),
+    (Command::Approve, "a"),
+    (Command::Ready, "d"),
+    (Command::MergeTopic, "m"),
+    (Command::CloseTopic, "x"),
+    (Command::EditWiki, "e"),
+    (Command::Browse, "o"),
+    (Command::Refresh, "r"),
+];
+
 fn keys((command, _, mac, other): &Entry) -> Option<&'static str> {
     let keys = if cfg!(target_os = "macos") { *mac } else { *other };
-    let review = || REVIEW_KEYS.iter().find(|entry| entry.0 == *command).map(|entry| entry.1);
-    Some(keys).filter(|keys| !keys.is_empty()).or_else(review)
+    let single = REVIEW_KEYS.iter().chain(PAGE_KEYS).find(|entry| entry.0 == *command);
+    Some(keys).filter(|keys| !keys.is_empty()).or(single.map(|entry| entry.1))
 }
 
-fn is_review_key(entry: &Entry) -> bool {
-    REVIEW_KEYS.iter().any(|(command, _)| *command == entry.0)
+/// Where a command's keys work. Where a text has the focus, a letter is only a
+/// letter.
+fn place(entry: &Entry) -> &'static str {
+    let is_in = |keys: &[(Command, &str)]| keys.iter().any(|(command, _)| *command == entry.0);
+    match () {
+        () if is_in(REVIEW_KEYS) => "Reading > Diff",
+        () if is_in(PAGE_KEYS) => "PageBody",
+        () => "Workspace",
+    }
 }
 
 pub fn bind_keys(cx: &mut App) {
     let bind = |entry: &Entry| {
-        // Where a text has the focus, a letter is only a letter.
-        let place = if is_review_key(entry) { "Reading > Diff" } else { "Workspace" };
-        keys(entry).map(|keys| KeyBinding::new(keys, Run(entry.0), Some(place)))
+        keys(entry).map(|keys| KeyBinding::new(keys, Run(entry.0), Some(place(entry))))
     };
     cx.bind_keys(COMMANDS.iter().filter_map(bind));
     cx.bind_keys([
@@ -199,9 +280,11 @@ mod tests {
             keys.dedup();
             assert_eq!(keys.len(), all);
         }
-        let mut keys: Vec<_> = REVIEW_KEYS.iter().map(|entry| entry.1).collect();
-        keys.sort_unstable();
-        keys.dedup();
-        assert_eq!(keys.len(), REVIEW_KEYS.len());
+        for single in [REVIEW_KEYS, PAGE_KEYS] {
+            let mut keys: Vec<_> = single.iter().map(|entry| entry.1).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            assert_eq!(keys.len(), single.len());
+        }
     }
 }

@@ -8,10 +8,12 @@ extern crate gpui_kit as gpui;
 
 mod commands;
 mod editor;
+mod forge;
 mod inbox;
 mod keys;
 mod link;
 mod model;
+mod page;
 mod pane;
 mod patch;
 mod picker;

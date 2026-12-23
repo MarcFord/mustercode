@@ -19,7 +19,7 @@ use gpui_kit::{
 };
 use mustercode_protocol::{
     Against, Agent, Event, Kind, Leftover, Overview, Project, Request, Response, ServerMessage,
-    SessionId, SessionInfo, SessionSpec, State, TaskId, TaskInfo, TerminalSize,
+    SessionId, SessionInfo, SessionSpec, State, TaskId, TaskInfo, TerminalSize, TopicId,
 };
 
 use crate::{
@@ -27,6 +27,7 @@ use crate::{
     editor::{EditorEvent, FileEditor},
     link::{FromDaemon, Link, Messages},
     model::{OverviewExt as _, is_agent, session_title, split_command, state_text},
+    page::{Page, PageEvent, Subject},
     pane::{Pane, PaneEvent},
     picker::{Choice, Picker},
     review::{Review, ReviewEvent},
@@ -41,12 +42,16 @@ const LISTED: usize = 100;
 
 /// What is shown next to a task's sessions.
 #[derive(Clone, Debug, Default, PartialEq)]
-enum Side {
+pub enum Side {
     #[default]
     Closed,
     Review,
     /// A file, and the line to begin at.
     File(String, usize),
+    /// Something from GitHub or GitLab, and the project it is part of.
+    Page(PathBuf, Subject),
+    /// A page of a wiki, to edit it.
+    WikiFile(PathBuf),
 }
 
 /// Which of a task's sessions are shown, next to each other.
@@ -91,6 +96,17 @@ impl Layout {
     }
 }
 
+/// How to start something. By default in a new task, in the project's folder.
+#[derive(Default)]
+pub struct Start {
+    pub task: Option<TaskId>,
+    /// In a folder of its own.
+    pub worktree: bool,
+    pub topic: Option<TopicId>,
+    /// Next to what is shown.
+    pub split: bool,
+}
+
 pub struct Workspace {
     pub link: Rc<Link>,
     pub overview: Rc<Overview>,
@@ -103,12 +119,16 @@ pub struct Workspace {
     sidebar: Entity<Sidebar>,
     agents: Vec<Agent>,
     inbox: bool,
-    task: Option<TaskId>,
+    pub task: Option<TaskId>,
     layouts: HashMap<TaskId, Layout>,
+    /// The side while there is no task.
+    loose_side: Side,
     panes: Vec<Entity<Pane>>,
     pane_events: Vec<Subscription>,
     pub review: Option<Entity<Review>>,
-    editor: Option<(TaskId, Entity<FileEditor>)>,
+    pub page: Option<Entity<Page>>,
+    /// With the folder that the file is in.
+    editor: Option<(PathBuf, Entity<FileEditor>)>,
     side_events: Option<Subscription>,
     /// The user was in the review or the file, not in a session.
     in_side: bool,
@@ -146,9 +166,11 @@ impl Workspace {
             inbox: false,
             task: None,
             layouts: HashMap::new(),
+            loose_side: Side::Closed,
             panes: vec![],
             pane_events: vec![],
             review: None,
+            page: None,
             editor: None,
             side_events: None,
             in_side: false,
@@ -160,6 +182,9 @@ impl Workspace {
                 this.tell_looking(window, cx);
                 if window.is_window_active() {
                     this.look_again(window, cx);
+                    if let Some(page) = &this.page {
+                        page.update(cx, |page, cx| page.look_again(cx));
+                    }
                 }
                 cx.notify();
             }),
@@ -189,6 +214,7 @@ impl Workspace {
         self.panes.clear();
         self.pane_events.clear();
         self.review = None;
+        self.page = None;
         self.problem = None;
         self.link.send(Request::Watch);
         self.ask_agents(cx);
@@ -209,7 +235,7 @@ impl Workspace {
         .detach();
     }
 
-    fn ask_agents(&self, cx: &mut Context<Self>) {
+    pub fn ask_agents(&self, cx: &mut Context<Self>) {
         let this = cx.weak_entity();
         self.link.ask(Request::Agents, move |answer, window, cx| {
             let Response::Agents(agents) = answer else { return };
@@ -254,7 +280,7 @@ impl Workspace {
         }
     }
 
-    fn report(&mut self, problem: impl Into<SharedString>, cx: &mut Context<Self>) {
+    pub fn report(&mut self, problem: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.problem = Some(problem.into());
         cx.notify();
     }
@@ -266,6 +292,9 @@ impl Workspace {
         let progress = |overview: &Overview, task: TaskId| -> Vec<_> {
             overview.sessions_of(task).map(|session| (session.state, session.turns)).collect()
         };
+        let merge = |overview: &Overview, task: TaskId| overview.task(task)?.merge.clone();
+        let merges =
+            self.task.is_some_and(|task| merge(&self.overview, task) != merge(&overview, task));
         let worked = self
             .task
             .is_some_and(|task| progress(&self.overview, task) != progress(&overview, task));
@@ -286,6 +315,10 @@ impl Workspace {
         self.sync(window, cx);
         if worked {
             self.look_again(window, cx);
+        }
+        // Its own answer changes the task too, and is new already.
+        if merges && let Some(page) = &self.page {
+            page.update(cx, |page, cx| page.look_again(cx));
         }
     }
 
@@ -364,7 +397,8 @@ impl Workspace {
     fn sync_side(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shown = |this: &Self| {
             let review = this.review.as_ref().map(Entity::entity_id);
-            review.or(this.editor.as_ref().map(|(_, editor)| editor.entity_id()))
+            let editor = this.editor.as_ref().map(|(_, editor)| editor.entity_id());
+            review.or(editor).or(this.page.as_ref().map(Entity::entity_id))
         };
         let before = shown(self);
         self.open_shown_side(window, cx);
@@ -382,11 +416,24 @@ impl Workspace {
 
     fn open_shown_side(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let task = self.task.filter(|_| !self.inbox).and_then(|id| self.overview.task(id)).cloned();
-        let layout = task.as_ref().and_then(|task| self.layouts.get(&task.id));
-        let side = layout.map_or(Side::Closed, |layout| layout.side.clone());
+        let side = match (&task, self.inbox) {
+            (_, true) => Side::Closed,
+            (Some(task), _) => {
+                self.layouts.get(&task.id).map_or(Side::Closed, |layout| layout.side.clone())
+            }
+            (None, _) => self.loose_side.clone(),
+        };
+        if side != Side::Review {
+            self.review = None;
+        }
+        if !matches!(side, Side::Page(..)) {
+            self.page = None;
+        }
+        if !matches!(side, Side::File(..) | Side::WikiFile(_)) {
+            self.editor = None;
+        }
         match (side, task) {
             (Side::Review, Some(task)) => {
-                self.editor = None;
                 match self.review.as_ref().filter(|review| review.read(cx).task() == task.id) {
                     Some(review) => review.update(cx, |review, cx| review.set_task(&task, cx)),
                     None => {
@@ -397,35 +444,75 @@ impl Workspace {
                 }
             }
             (Side::File(name, line), Some(task)) => {
-                self.review = None;
-                let open = self.editor.as_ref();
-                if open.is_some_and(|(id, open)| *id == task.id && open.read(cx).name == name) {
-                    return;
-                }
-                match FileEditor::open(task.folder(), name.clone(), line, window, cx) {
-                    Ok(editor) => {
-                        self.side_events =
-                            Some(cx.subscribe(&editor, |_, _, _: &EditorEvent, cx| cx.notify()));
-                        self.editor = Some((task.id, editor));
-                    }
-                    Err(problem) => {
-                        self.report(format!("Could not open {name}: {problem}"), cx);
-                        self.editor = None;
-                        self.set_side(Side::Closed);
-                    }
+                self.open_file(task.folder().to_owned(), name, line, window, cx);
+            }
+            (Side::WikiFile(file), _) => {
+                let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let folder = file.parent().unwrap_or(&file).to_owned();
+                self.open_file(folder, name, 1, window, cx);
+            }
+            (Side::Page(project, subject), _) => {
+                let same = |page: &&Entity<Page>| {
+                    let page = page.read(cx);
+                    page.project == project && page.subject == subject
+                };
+                if self.page.as_ref().filter(same).is_none() {
+                    let link = self.link.clone();
+                    let page = cx.new(|cx| Page::new(project, subject, link, window, cx));
+                    self.side_events = Some(cx.subscribe_in(&page, window, Self::on_page));
+                    self.page = Some(page);
                 }
             }
-            _ => {
-                self.review = None;
+            _ => self.in_side = false,
+        }
+    }
+
+    fn open_file(
+        &mut self,
+        folder: PathBuf,
+        name: String,
+        line: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let open = self.editor.as_ref();
+        if open.is_some_and(|(old, open)| *old == folder && open.read(cx).name == name) {
+            return;
+        }
+        match FileEditor::open(&folder, name.clone(), line, window, cx) {
+            Ok(editor) => {
+                self.side_events =
+                    Some(cx.subscribe(&editor, |_, _, _: &EditorEvent, cx| cx.notify()));
+                self.editor = Some((folder, editor));
+            }
+            Err(problem) => {
+                self.report(format!("Could not open {name}: {problem}"), cx);
                 self.editor = None;
-                self.in_side = false;
+                self.set_side(Side::Closed);
             }
         }
     }
 
     fn set_side(&mut self, side: Side) {
-        if let Some(task) = self.task {
-            self.layouts.entry(task).or_default().side = side;
+        match self.task {
+            Some(task) => self.layouts.entry(task).or_default().side = side,
+            None => self.loose_side = side,
+        }
+    }
+
+    fn on_page(
+        &mut self,
+        page: &Entity<Page>,
+        event: &PageEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            PageEvent::Open(subject) => {
+                let project = page.read(cx).project.clone();
+                self.open_side(Side::Page(project, subject.clone()), window, cx);
+            }
+            PageEvent::Say(text) => self.report(text.clone(), cx),
         }
     }
 
@@ -445,7 +532,7 @@ impl Workspace {
         }
     }
 
-    fn open_side(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_side(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
         self.inbox = false;
         self.set_side(side);
         self.in_side = true;
@@ -456,6 +543,7 @@ impl Workspace {
     fn side_has_focus(&self, window: &Window, cx: &App) -> bool {
         self.review.as_ref().is_some_and(|review| review.read(cx).has_focus(window, cx))
             || self.editor.as_ref().is_some_and(|(_, open)| open.read(cx).has_focus(window, cx))
+            || self.page.as_ref().is_some_and(|page| page.read(cx).has_focus(window, cx))
     }
 
     /// Call this before something else gets the focus for a moment.
@@ -491,6 +579,8 @@ impl Workspace {
             review.update(cx, |review, cx| review.focus(window, cx));
         } else if let Some((_, editor)) = self.editor.as_ref().filter(|_| in_side) {
             editor.update(cx, |editor, cx| editor.focus(window, cx));
+        } else if let Some(page) = self.page.as_ref().filter(|_| in_side) {
+            page.update(cx, |page, cx| page.focus(window, cx));
         } else if let Some(pane) = self.current_pane(cx) {
             pane.update(cx, |pane, cx| pane.focus(window, cx));
         } else if self.inbox {
@@ -500,7 +590,7 @@ impl Workspace {
         }
     }
 
-    fn current(&self) -> Option<SessionId> {
+    pub fn current(&self) -> Option<SessionId> {
         let task = self.task.filter(|_| !self.inbox)?;
         self.layouts.get(&task)?.current()
     }
@@ -509,7 +599,7 @@ impl Workspace {
         self.overview.session(self.current()?)
     }
 
-    fn current_pane(&self, cx: &App) -> Option<Entity<Pane>> {
+    pub fn current_pane(&self, cx: &App) -> Option<Entity<Pane>> {
         let id = self.current()?;
         self.panes.iter().find(|pane| pane.read(cx).id() == id).cloned()
     }
@@ -580,20 +670,13 @@ impl Workspace {
 
     // Starting something
 
-    fn start(
-        &mut self,
-        agent: &Agent,
-        cwd: PathBuf,
-        task: Option<TaskId>,
-        worktree: bool,
-        split: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn start(&mut self, agent: &Agent, cwd: PathBuf, start: Start, cx: &mut Context<Self>) {
+        let Start { task, worktree, topic, split } = start;
         let spec =
             SessionSpec { kind: agent.kind, command: agent.command.clone(), cwd, name: None, task };
         let this = cx.weak_entity();
         self.link.ask(
-            Request::Start { spec, size: FIRST_SIZE, worktree },
+            Request::Start { spec, size: FIRST_SIZE, worktree, topic },
             move |answer, window, cx| {
                 let Response::Started { session } = answer else { return };
                 let _ = this.update(cx, |this, cx| {
@@ -607,14 +690,14 @@ impl Workspace {
     }
 
     /// The project of the current task, or the first one.
-    fn project(&self) -> Option<PathBuf> {
+    pub fn project(&self) -> Option<PathBuf> {
         let task = self.task.and_then(|task| self.overview.task(task));
         let first = || self.overview.projects.first().map(|project| project.path.clone());
         task.map(|task| task.project.clone()).or_else(first)
     }
 
     /// Choices of what to start. An empty command is the user's shell.
-    fn agent_choices(
+    pub fn agent_choices(
         &self,
         query: &str,
         start: impl Fn(&Agent, &mut Workspace, &mut Window, &mut Context<Workspace>) + Clone + 'static,
@@ -672,7 +755,8 @@ impl Workspace {
                 let known = this.agents.iter().any(|known| {
                     known.command.first() == agent.command.first() && known.kind == agent.kind
                 });
-                this.start(agent, path.clone(), None, own && known, false, cx);
+                let start = Start { worktree: own && known, ..Start::default() };
+                this.start(agent, path.clone(), start, cx);
             });
             if query.is_empty() && in_git {
                 let path = project.clone();
@@ -706,7 +790,8 @@ impl Workspace {
         let picker = picker.find(move |query, this, _, _| {
             let path = project.clone();
             this.agent_choices(query, move |agent, this, _, cx| {
-                this.start(agent, path.clone(), Some(task), false, false, cx);
+                let start = Start { task: Some(task), ..Start::default() };
+                this.start(agent, path.clone(), start, cx);
             })
         });
         self.open_picker(picker, window, cx);
@@ -715,7 +800,8 @@ impl Workspace {
     fn new_terminal(&mut self, split: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.project() else { return self.pick_folder(window, cx) };
         let shell = Agent { name: String::new(), kind: Kind::Terminal, command: vec![] };
-        self.start(&shell, project, self.task, false, split, cx);
+        let start = Start { task: self.task, split, ..Start::default() };
+        self.start(&shell, project, start, cx);
     }
 
     fn pick_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -741,7 +827,7 @@ impl Workspace {
 
     // Projects
 
-    fn pick_project(
+    pub fn pick_project(
         &mut self,
         title: &'static str,
         window: &mut Window,
@@ -876,7 +962,7 @@ impl Workspace {
 
     // Changes
 
-    fn current_task(&self) -> Option<&TaskInfo> {
+    pub fn current_task(&self) -> Option<&TaskInfo> {
         self.overview.task(self.task?)
     }
 
@@ -915,29 +1001,9 @@ impl Workspace {
         if task.review.comments.is_empty() {
             return self.report("There are no comments to send", cx);
         }
-        let agents: Vec<_> = self.overview.sessions_of(id).filter(|s| is_agent(s)).collect();
-        let current = self.current().filter(|id| agents.iter().any(|agent| agent.id == *id));
-        match (agents.as_slice(), current) {
-            ([], _) => self.report("Add an agent to this task first", cx),
-            ([only], _) => {
-                self.link.send(Request::SendComments { task: id, session: only.id });
-            }
-            (_, Some(session)) => {
-                self.link.send(Request::SendComments { task: id, session });
-            }
-            (several, None) => {
-                let choice = |agent: &&SessionInfo| {
-                    let session = agent.id;
-                    Choice::new(session_title(agent), move |this, _, _| {
-                        this.link.send(Request::SendComments { task: id, session });
-                    })
-                    .detail(Some(state_text(agent.state)))
-                };
-                let choices = several.iter().map(choice).collect();
-                let picker = Picker::new("Send the comments to", "Choose an agent", window, cx);
-                self.open_picker(picker.choices(choices), window, cx);
-            }
-        }
+        self.pick_own_agent(id, "Send the comments to", window, cx, move |this, session, _, _| {
+            this.link.send(Request::SendComments { task: id, session });
+        });
     }
 
     /// Opens a list that is filled when the daemon has answered.
@@ -1252,6 +1318,32 @@ impl Workspace {
             | Command::KeepOurs
             | Command::KeepTheirs
             | Command::KeepBoth => self.in_review(command, window, cx),
+            Command::Issues
+            | Command::MergeRequests
+            | Command::TaskMerge
+            | Command::TaskIssue
+            | Command::NewIssue
+            | Command::Push
+            | Command::Pull
+            | Command::Pipeline
+            | Command::SendReview
+            | Command::Wiki
+            | Command::PublishWiki
+            | Command::StartTopic
+            | Command::WriteComment
+            | Command::AnswerThread
+            | Command::ResolveThread
+            | Command::BriefThreads
+            | Command::ShowLog
+            | Command::BriefCheck
+            | Command::RunCheck
+            | Command::Approve
+            | Command::Ready
+            | Command::MergeTopic
+            | Command::CloseTopic
+            | Command::EditWiki
+            | Command::Browse
+            | Command::Refresh => self.run_forge(command, window, cx),
             Command::Copy => {
                 if let Some(pane) = pane {
                     pane.update(cx, |pane, cx| pane.copy(cx));
@@ -1351,7 +1443,7 @@ impl Workspace {
         let side = match (&self.review, &self.editor) {
             (Some(review), _) => Some(AnyView::from(review.clone())),
             (_, Some((_, editor))) => Some(AnyView::from(editor.clone())),
-            _ => None,
+            _ => self.page.clone().map(AnyView::from),
         };
         // Drawn again only when it changes.
         let side = side.map(|side| side.cached(StyleRefinement::default().size_full()));

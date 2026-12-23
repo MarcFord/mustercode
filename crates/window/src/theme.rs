@@ -6,7 +6,7 @@ use gpui_kit::{
     component::{Theme, ThemeConfig, ThemeMode},
     *,
 };
-use mustercode_protocol::State;
+use mustercode_protocol::{CheckState, State};
 use serde::Deserialize;
 
 use crate::settings::{Settings, ThemeChoice};
@@ -58,6 +58,17 @@ pub fn state_color(state: State, cx: &App) -> Hsla {
         State::NeedsYou => palette.needs_you,
         State::Done => palette.done,
         State::Idle | State::Unknown | State::Exited => cx.global::<Theme>().muted_foreground,
+    }
+}
+
+pub fn check_color(state: CheckState, cx: &App) -> Hsla {
+    let (palette, theme) = (cx.global::<Palette>(), cx.global::<Theme>());
+    match state {
+        CheckState::Running => palette.working,
+        CheckState::Passed => theme.success,
+        CheckState::Failed => theme.danger,
+        CheckState::Stopped | CheckState::Manual => theme.warning,
+        CheckState::Skipped => theme.muted_foreground,
     }
 }
 

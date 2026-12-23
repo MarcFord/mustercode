@@ -77,6 +77,11 @@ impl Picker {
         Self { title: title.into(), hint: hint.into(), choices: vec![], find: None, state }
     }
 
+    pub fn hint(mut self, hint: impl Into<SharedString>) -> Self {
+        self.hint = hint.into();
+        self
+    }
+
     pub fn choices(mut self, choices: Vec<Choice>) -> Self {
         self.choices = choices;
         self

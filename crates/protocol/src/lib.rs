@@ -6,6 +6,7 @@
 mod client;
 mod content;
 mod files;
+mod forge;
 mod review;
 mod system;
 mod transport;
@@ -15,13 +16,14 @@ use std::path::{Path, PathBuf};
 pub use client::*;
 pub use content::*;
 pub use files::*;
+pub use forge::*;
 pub use review::*;
 use serde::{Deserialize, Serialize};
 pub use system::*;
 pub use transport::*;
 
 /// Raised whenever a message changes in a way older peers cannot read.
-pub const PROTOCOL: u32 = 3;
+pub const PROTOCOL: u32 = 4;
 
 /// Set in the environment of every program the daemon starts.
 pub const SESSION_VARIABLE: &str = "MUSTERCODE_SESSION";
@@ -53,6 +55,10 @@ pub enum Request {
         /// Gives a new task a worktree of its own, if it is in a repository.
         #[serde(default)]
         worktree: bool,
+        /// Starts a new task about it, which needs a worktree. The first agent
+        /// gets an issue as the draft of its first prompt.
+        #[serde(default)]
+        topic: Option<TopicId>,
     },
     /// Sends the session's content now and whenever it changes.
     Attach {
@@ -180,6 +186,76 @@ pub enum Request {
         task: TaskId,
         session: SessionId,
     },
+    /// Lists issues or merge requests.
+    Topics {
+        project: PathBuf,
+        kind: TopicKind,
+        search: Search,
+    },
+    Topic {
+        project: PathBuf,
+        topic: TopicId,
+    },
+    NewIssue {
+        project: PathBuf,
+        title: String,
+        text: String,
+    },
+    ChangeTopic {
+        project: PathBuf,
+        topic: TopicId,
+        change: TopicChange,
+    },
+    /// A prompt about something, for the user to change and send.
+    Brief {
+        project: PathBuf,
+        about: About,
+    },
+    /// Suggests a title and a text for the task's merge request.
+    Proposal {
+        task: TaskId,
+    },
+    /// Pushes the task's branch and opens a merge request for it.
+    Propose {
+        task: TaskId,
+        proposal: Proposal,
+        draft: bool,
+    },
+    /// Sends the task's commits to its branch on the server.
+    Push {
+        task: TaskId,
+    },
+    /// Puts the review's comments on the task's merge request.
+    SendReview {
+        task: TaskId,
+    },
+    /// The newest pipeline of a branch, or of the default one.
+    Checks {
+        project: PathBuf,
+        branch: Option<String>,
+    },
+    /// The end of a job's log.
+    CheckLog {
+        project: PathBuf,
+        check: String,
+    },
+    /// Runs a job again, or starts one that waits for that.
+    RunCheck {
+        project: PathBuf,
+        check: String,
+    },
+    /// Brings what is new on the server into the project's own folder.
+    Pull {
+        project: PathBuf,
+    },
+    /// Gets the wiki's newest version and lists its pages.
+    Wiki {
+        project: PathBuf,
+    },
+    /// Puts edited pages of the wiki on the server.
+    PublishWiki {
+        project: PathBuf,
+    },
     /// Lists a directory as a project, even while nothing runs in it.
     OpenProject {
         path: PathBuf,
@@ -240,6 +316,21 @@ impl Request {
                 | Self::AbortMerge { .. }
                 | Self::Land { .. }
                 | Self::SendComments { .. }
+                | Self::Topics { .. }
+                | Self::Topic { .. }
+                | Self::NewIssue { .. }
+                | Self::ChangeTopic { .. }
+                | Self::Brief { .. }
+                | Self::Proposal { .. }
+                | Self::Propose { .. }
+                | Self::Push { .. }
+                | Self::SendReview { .. }
+                | Self::Checks { .. }
+                | Self::CheckLog { .. }
+                | Self::RunCheck { .. }
+                | Self::Pull { .. }
+                | Self::Wiki { .. }
+                | Self::PublishWiki { .. }
         )
     }
 
@@ -267,18 +358,31 @@ pub enum ServerMessage {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Response {
-    Hello { protocol: u32, version: String, pid: u32 },
+    Hello {
+        protocol: u32,
+        version: String,
+        pid: u32,
+    },
     Done,
     Overview(Overview),
     Text(String),
     Prompts(Vec<PastPrompt>),
     Agents(Vec<Agent>),
-    Started { session: SessionId },
+    Started {
+        session: SessionId,
+    },
     Unfinished(Unfinished),
     Changes(Changes),
     Log(Vec<Commit>),
     Branches(Vec<String>),
     Files(Vec<String>),
+    Topics(Vec<Topic>),
+    Discussion(Box<Discussion>),
+    /// The one that was just made.
+    Topic(TopicId),
+    Proposal(Proposal),
+    Checks(Checks),
+    Wiki(Wiki),
     Content(Content),
 }
 
@@ -342,6 +446,11 @@ pub struct TaskInfo {
     pub worktree: Option<Worktree>,
     #[serde(default)]
     pub review: Review,
+    /// The issue it is about.
+    #[serde(default)]
+    pub issue: Option<u64>,
+    #[serde(default)]
+    pub merge: Option<TaskMerge>,
 }
 
 impl TaskInfo {

@@ -6,9 +6,11 @@ use std::{rc::Rc, sync::mpsc};
 
 use gpui_kit::{test::TestWindowExt as _, *};
 use mustercode_protocol::{
-    Against, Agent, Ask, Call, Changes, Comment, Content, Event, Frame, Item, Kind, Leftover,
-    Overview, PastPrompt, PermissionOption, Request, Response, Review, Run as Cells, ServerMessage,
-    SessionId, SessionInfo, State, Style, Transcript, Unfinished, Worktree,
+    About, Against, Agent, Ask, Call, Changes, Check, CheckState, Checks, Comment, Content,
+    Discussion, Event, Frame, Item, Kind, Leftover, Merge, MergeWay, Overview, PastPrompt,
+    PermissionOption, Post, Proposal, Request, Response, Review, Run as Cells, Search,
+    ServerMessage, SessionId, SessionInfo, Standing, State, Style, TaskMerge, Thread, Topic,
+    TopicChange, TopicId, TopicKind, Transcript, Unfinished, Worktree,
 };
 
 use crate::{
@@ -588,4 +590,194 @@ fn a_closed_review_is_forgotten(cx: &mut TestAppContext) {
     // The last drawing still had it.
     test.run(Command::NextTask, cx);
     assert!(review.upgrade().is_none());
+}
+
+fn topic(id: TopicId, title: &str) -> Topic {
+    Topic {
+        id,
+        title: title.into(),
+        author: "ann".into(),
+        standing: Standing::Open,
+        labels: vec!["bug".into()],
+        url: "https://example.com/1".into(),
+    }
+}
+
+fn discussion(id: TopicId) -> Response {
+    let post = Post { author: "bob".into(), time: 0, text: "Why? ![x](https://x.test/a)".into() };
+    let thread =
+        Thread { id: Some("t1".into()), place: None, resolved: Some(false), posts: vec![post] };
+    let failed = Check {
+        id: Some("77".into()),
+        name: "lint".into(),
+        group: None,
+        state: CheckState::Failed,
+        optional: false,
+        url: None,
+    };
+    let merge = Merge {
+        from: "work".into(),
+        into: "main".into(),
+        forked: false,
+        commit: "abc123".into(),
+        obstacle: None,
+        approved: false,
+        ways: vec![MergeWay::Merge, MergeWay::Squash],
+        checks: Checks { state: Some(CheckState::Failed), list: vec![failed] },
+    };
+    Response::Discussion(Box::new(Discussion {
+        topic: topic(id, "It breaks"),
+        time: 0,
+        text: "Some *text*".into(),
+        threads: vec![thread],
+        cut: false,
+        merge: (id.kind == TopicKind::Merge).then_some(merge),
+    }))
+}
+
+const SEND: &str = if cfg!(target_os = "macos") { "cmd-enter" } else { "ctrl-enter" };
+
+fn change(id: TopicId, change: TopicChange) -> Request {
+    Request::ChangeTopic { project: "/a".into(), topic: id, change }
+}
+
+/// Three sessions, and a merge request for the first task, which is shown.
+fn on_merge(cx: &mut TestAppContext) -> (Test, TopicId) {
+    let id = TopicId::merge(12);
+    let mut overview = three();
+    overview.tasks[0].merge = Some(TaskMerge {
+        number: 12,
+        branch: Some("work".into()),
+        standing: Standing::Open,
+        checks: Some(CheckState::Failed),
+    });
+    let test = Test::new(overview, cx);
+    test.run(Command::TaskMerge, cx);
+    let asks = Request::Topic { project: "/a".into(), topic: id };
+    test.answer(|request| *request == asks, discussion(id), cx);
+    test.asked();
+    (test, id)
+}
+
+#[gpui_kit::test]
+fn a_task_starts_from_an_issue(cx: &mut TestAppContext) {
+    let test = Test::new(three(), cx);
+    let agent =
+        Agent { name: "Claude".into(), kind: Kind::Terminal, command: vec!["claude".into()] };
+    test.answer(|request| *request == Request::Agents, Response::Agents(vec![agent]), cx);
+    test.run(Command::Issues, cx);
+    let asks =
+        Request::Topics { project: "/a".into(), kind: TopicKind::Issue, search: Search::default() };
+    let issues = [(4, "Slow start"), (5, "It breaks")];
+    let issues = issues.map(|(number, title)| topic(TopicId::issue(number), title)).to_vec();
+    test.answer(|request| *request == asks, Response::Topics(issues), cx);
+    test.type_text("BREAKS ann", cx);
+    test.press("enter", cx);
+    let id = TopicId::issue(5);
+    let asks = Request::Topic { project: "/a".into(), topic: id };
+    test.answer(|request| *request == asks, discussion(id), cx);
+    test.press("s", cx);
+    test.press("enter", cx);
+    let started = test.asked().into_iter().find_map(|request| match request {
+        Request::Start { spec, worktree, topic, .. } => Some((spec.command, worktree, topic)),
+        _ => None,
+    });
+    assert_eq!(started, Some((vec!["claude".into()], true, Some(id))));
+}
+
+#[gpui_kit::test]
+fn a_merge_is_confirmed_and_names_the_commit_that_was_seen(cx: &mut TestAppContext) {
+    let (test, id) = on_merge(cx);
+    test.press("m", cx);
+    // The first choice is not to.
+    test.press("enter", cx);
+    assert_eq!(test.asked(), []);
+    test.press("m", cx);
+    test.press("down", cx);
+    test.press("down", cx);
+    test.press("enter", cx);
+    let squash = TopicChange::Merge { commit: "abc123".into(), way: MergeWay::Squash };
+    assert_eq!(test.asked(), [change(id, squash)]);
+}
+
+/// The letters are commands only where nothing is written.
+#[gpui_kit::test]
+fn a_comment_stays_until_it_has_arrived(cx: &mut TestAppContext) {
+    let (test, id) = on_merge(cx);
+    test.press("c", cx);
+    test.type_text("max", cx);
+    assert_eq!(test.asked(), []);
+    let comment = change(id, TopicChange::Comment("max".into()));
+    test.press(SEND, cx);
+    let call = test.calls.try_iter().find(|call| call.request == comment).unwrap();
+    test.message(ServerMessage::Reply { id: call.id, result: Err("no network".into()) }, cx);
+    test.press(SEND, cx);
+    test.answer(|request| *request == comment, Response::Done, cx);
+    // It is gone, and the keys work again.
+    test.asked();
+    test.press("v", cx);
+    test.press("enter", cx);
+    let resolve = TopicChange::Resolve { thread: "t1".into(), resolved: true };
+    assert!(test.asked().contains(&change(id, resolve)));
+}
+
+/// What strangers wrote reaches an agent only when the user sends it.
+#[gpui_kit::test]
+fn a_failed_job_becomes_a_draft(cx: &mut TestAppContext) {
+    let mut own = overview(vec![acp(1, State::Idle)]);
+    own.tasks[0].merge = Some(TaskMerge {
+        number: 12,
+        branch: Some("work".into()),
+        standing: Standing::Open,
+        checks: None,
+    });
+    let test = Test::new(own, cx);
+    test.type_text("Mine.", cx);
+    test.run(Command::TaskMerge, cx);
+    let shown = discussion(TopicId::merge(12));
+    test.answer(|request| matches!(request, Request::Topic { .. }), shown, cx);
+    test.press("f", cx);
+    let about = About::Check { id: "77".into(), name: "lint".into() };
+    let brief = Request::Brief { project: "/a".into(), about };
+    test.answer(|request| *request == brief, Response::Text("Fix the job.".into()), cx);
+    assert!(
+        !test.asked().iter().any(|r| matches!(r, Request::Prompt { .. } | Request::Input { .. }))
+    );
+    test.press(SEND, cx);
+    let text = "Mine.\n\nFix the job.".into();
+    assert!(test.asked().contains(&Request::Prompt { session: 1, text }));
+}
+
+#[gpui_kit::test]
+fn a_new_merge_request_can_be_changed_before_it_is_opened(cx: &mut TestAppContext) {
+    let test = Test::new(three(), cx);
+    test.run(Command::TaskMerge, cx);
+    let proposal = Proposal { title: "Add it".into(), text: "Because.".into() };
+    test.answer(|r| *r == Request::Proposal { task: 1 }, Response::Proposal(proposal), cx);
+    test.press("end", cx);
+    test.type_text(" now", cx);
+    test.press(SEND, cx);
+    let proposal = Proposal { title: "Add it now".into(), text: "Because.".into() };
+    let propose = Request::Propose { task: 1, proposal, draft: false };
+    test.answer(|request| *request == propose, Response::Topic(TopicId::merge(3)), cx);
+    let made = Request::Topic { project: "/a".into(), topic: TopicId::merge(3) };
+    assert!(test.asked().contains(&made));
+}
+
+#[gpui_kit::test]
+fn a_project_without_tasks_can_show_its_pipeline(cx: &mut TestAppContext) {
+    let mut empty = three();
+    empty.tasks.clear();
+    empty.sessions.clear();
+    let test = Test::new(empty, cx);
+    test.run(Command::Pipeline, cx);
+    let Response::Discussion(found) = discussion(TopicId::merge(1)) else { unreachable!() };
+    let checks = found.merge.unwrap().checks;
+    test.answer(|r| matches!(r, Request::Checks { .. }), Response::Checks(checks), cx);
+    test.press("l", cx);
+    let log = Request::CheckLog { project: "/b".into(), check: "77".into() };
+    test.answer(|r| *r == log, Response::Text("one\ntwo".into()), cx);
+    test.press("up", cx);
+    test.run(Command::CloseSide, cx);
+    assert!(cx.read(|cx| test.workspace.read(cx).page.is_none()));
 }

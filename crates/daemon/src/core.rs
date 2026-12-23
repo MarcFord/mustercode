@@ -17,7 +17,7 @@ use anyhow::{Context as _, Result, bail};
 use mustercode_protocol::{
     Agent, Ask, Content, DIR_VARIABLE, Frame, Kind, Leftover, Overview, PastPrompt, Paths, Project,
     Report, Review, SESSION_VARIABLE, SessionId, SessionInfo, SessionSpec, State, TaskId, TaskInfo,
-    TerminalSize,
+    TerminalSize, TopicId,
 };
 
 use crate::{
@@ -27,6 +27,7 @@ use crate::{
     environment::{Environment, UserEnvironment},
     git::{Git, slug},
     lock,
+    merges::{Beginning, Watched},
     notify::{self, Notification},
     platform, prompts,
     server::Clients,
@@ -54,12 +55,15 @@ pub struct Daemon {
     pub clients: Clients,
     exe: String,
     environment: UserEnvironment,
-    settings: Settings,
+    pub settings: Settings,
     detector: Detector,
     sessions: Mutex<Sessions>,
     saving: Mutex<()>,
     prompts: Mutex<()>,
     look: Signal,
+    pub watched: Watched,
+    /// Held while a copy of a wiki changes.
+    pub wikis: Mutex<()>,
     stopping: AtomicBool,
 }
 
@@ -272,6 +276,8 @@ impl Daemon {
             saving: Mutex::default(),
             prompts: Mutex::default(),
             look: Signal::default(),
+            watched: Watched::default(),
+            wikis: Mutex::default(),
             stopping: AtomicBool::new(false),
         }))
     }
@@ -290,6 +296,7 @@ impl Daemon {
             for id in ids {
                 this.restore(id);
             }
+            this.watch_pipelines();
         });
         let this = self.clone();
         std::thread::spawn(move || {
@@ -377,6 +384,7 @@ impl Daemon {
         mut spec: SessionSpec,
         size: TerminalSize,
         worktree: bool,
+        topic: Option<TopicId>,
     ) -> Result<SessionId> {
         if spec.command.is_empty() {
             bail!("no command was given");
@@ -385,7 +393,10 @@ impl Daemon {
             bail!("{} is not a directory", spec.cwd.display());
         }
         check_size(size)?;
-        if spec.task.is_none() {
+        if topic.is_some() && spec.task.is_some() {
+            bail!("only a new task can be about something");
+        }
+        if spec.task.is_none() && topic.is_none() {
             // Someone who starts a program in a task's folder means that task.
             let sessions = lock(&self.sessions);
             let mut tasks = sessions.tasks.values();
@@ -394,8 +405,14 @@ impl Daemon {
             };
             spec.task = tasks.find(inside).map(|task| task.id);
         }
-        let made = match spec.task {
-            None if worktree => self.new_worktree_task(&spec)?,
+        let mut draft = String::new();
+        let made = match (spec.task, topic) {
+            (None, Some(topic)) => {
+                let (task, first) = self.new_topic_task(&spec, topic)?;
+                draft = first;
+                Some(task)
+            }
+            (None, None) if worktree => self.new_worktree_task(&spec)?,
             _ => None,
         };
         spec.task = spec.task.or(made);
@@ -411,7 +428,11 @@ impl Daemon {
             }
             sessions.last_id += 1;
             let id = sessions.last_id;
-            sessions.all.insert(id, Session::new(spec.clone(), task, size));
+            let mut session = Session::new(spec.clone(), task, size);
+            if session.agent.is_some() || spec.kind == Kind::Acp {
+                session.draft = draft;
+            }
+            sessions.all.insert(id, session);
             (id, task)
         };
         if let Err(error) = self.launch(id, spec.command, None) {
@@ -442,8 +463,7 @@ impl Daemon {
             sessions.last_task += 1;
             sessions.last_task
         };
-        let folder = self.paths.worktrees.join(Project { path: project.clone() }.name());
-        std::fs::create_dir_all(&folder).context("could not make the worktree's folder")?;
+        let folder = self.worktrees_of(&project)?;
         let name = spec.name.as_deref().and_then(slug).unwrap_or_else(|| format!("task-{id}"));
         let worktree = Some(git.add_worktree(&folder, &name)?);
         let task = TaskInfo {
@@ -452,11 +472,35 @@ impl Daemon {
             worktree,
             review: Review::default(),
             project: project.clone(),
+            issue: None,
+            merge: None,
         };
         let mut sessions = lock(&self.sessions);
         sessions.open_project(project);
         sessions.tasks.insert(id, task);
         Ok(Some(id))
+    }
+
+    /// A task about an issue or a merge request, and its first prompt.
+    fn new_topic_task(&self, spec: &SessionSpec, topic: TopicId) -> Result<(TaskId, String)> {
+        let project = project_of(&spec.cwd);
+        let Beginning { name, worktree, issue, merge, draft } =
+            self.begin_topic(&project, topic)?;
+        let mut sessions = lock(&self.sessions);
+        sessions.last_task += 1;
+        let id = sessions.last_task;
+        let task = TaskInfo {
+            id,
+            name: Some(spec.name.clone().unwrap_or(name)),
+            worktree: Some(worktree),
+            review: Review::default(),
+            project: project.clone(),
+            issue,
+            merge,
+        };
+        sessions.open_project(project);
+        sessions.tasks.insert(id, task);
+        Ok((id, draft))
     }
 
     pub fn restart(self: &Arc<Self>, id: SessionId) -> Result<()> {
@@ -1045,7 +1089,15 @@ impl Sessions {
         self.open_project(project.clone());
         self.last_task += 1;
         let id = self.last_task;
-        let task = TaskInfo { id, project, name: None, worktree: None, review: Review::default() };
+        let task = TaskInfo {
+            id,
+            project,
+            name: None,
+            worktree: None,
+            review: Review::default(),
+            issue: None,
+            merge: None,
+        };
         self.tasks.insert(id, task);
         id
     }
@@ -1134,7 +1186,7 @@ fn look_up(terminal: &Terminal, known: Option<Foreground>) -> Option<Foreground>
     Some(Foreground { pid, since, agent })
 }
 
-fn find_program(name: &str, environment: &Environment, cwd: &Path) -> Result<String> {
+pub fn find_program(name: &str, environment: &Environment, cwd: &Path) -> Result<String> {
     let path = environment.iter().find(|(name, _)| name.eq_ignore_ascii_case("PATH"));
     let found = which::which_in(name, path.map(|(_, value)| value), cwd)
         .ok()

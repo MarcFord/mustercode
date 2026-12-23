@@ -3,20 +3,24 @@
 //! Its messages can quote files, so they go to the client and never to the log.
 
 use std::{
-    io::{Read as _, Write as _},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
 };
 
 use anyhow::{Context as _, Result, bail};
-use mustercode_protocol::{Against, Changes, Commit, Unfinished, Worktree};
+use mustercode_protocol::{Against, Changes, Commit, Proposal, Unfinished, Worktree};
 
-use crate::{environment::Environment, platform};
+use crate::{
+    environment::Environment,
+    tool::{self, Answer, Keep},
+};
 
 /// More than this is not reviewed by hand, and would only cost memory.
-const MAX_PATCH: u64 = 1024 * 1024;
-const MAX_ERROR: usize = 2000;
+const MAX_PATCH: usize = 1024 * 1024;
+/// For what needs the network.
+const NETWORK_LIMIT: Duration = Duration::from_secs(300);
 /// They would make git work on another repository.
 const REMOVED: &[&str] = &["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX"];
 
@@ -25,13 +29,6 @@ const REMOVED: &[&str] = &["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PR
 pub struct Git<'a> {
     pub dir: &'a Path,
     pub environment: &'a Environment,
-}
-
-struct Answer {
-    ok: bool,
-    output: Vec<u8>,
-    cut: bool,
-    error: String,
 }
 
 /// Lists new files as changed without changing the user's index.
@@ -46,7 +43,6 @@ impl Drop for TemporaryIndex {
 impl Git<'_> {
     fn ask(&self, index: Option<&Path>, arguments: &[&str], input: &str) -> Result<Answer> {
         let mut command = Command::new("git");
-        platform::own_group(&mut command);
         command.envs(self.environment);
         for name in REMOVED {
             command.env_remove(name);
@@ -58,24 +54,8 @@ impl Git<'_> {
             command.env("GIT_INDEX_FILE", index);
         }
         command.arg("-C").arg(self.dir).args(["-c", "core.quotePath=false"]).args(arguments);
-        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = command.spawn().context("could not run git")?;
-        let (stdin, stdout, stderr) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take());
-        let mut output = Vec::new();
-        let mut error = Vec::new();
-        std::thread::scope(|scope| {
-            // It fails when git does not read it all, which its status tells.
-            scope.spawn(|| stdin.map(|mut stdin| stdin.write_all(input.as_bytes())));
-            scope.spawn(|| stderr.map(|mut stderr| stderr.read_to_end(&mut error)));
-            if let Some(stdout) = stdout {
-                let _ = stdout.take(MAX_PATCH + 1).read_to_end(&mut output);
-            }
-        });
-        let cut = output.len() as u64 > MAX_PATCH;
-        let ok = child.wait()?.success() || cut;
-        let error = String::from_utf8_lossy(&error).trim().chars().take(MAX_ERROR).collect();
-        Ok(Answer { ok, output, cut, error })
+        let network = matches!(arguments.first(), Some(&("push" | "fetch" | "pull" | "clone")));
+        tool::run(command, input, Keep::Start(MAX_PATCH), network.then_some(NETWORK_LIMIT))
     }
 
     fn succeeds(&self, arguments: &[&str]) -> Result<bool> {
@@ -105,7 +85,7 @@ impl Git<'_> {
         self.succeeds(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).unwrap_or(false)
     }
 
-    fn branch(&self) -> Option<String> {
+    pub fn branch(&self) -> Option<String> {
         self.line(&["symbolic-ref", "--short", "--quiet", "HEAD"]).ok()
     }
 
@@ -117,6 +97,22 @@ impl Git<'_> {
     pub fn add_worktree(&self, folder: &Path, name: &str) -> Result<Worktree> {
         let start = self.line(&["rev-parse", "HEAD"])?;
         let base = self.branch().unwrap_or_else(|| start.clone());
+        self.add_worktree_at(
+            folder,
+            name,
+            &start,
+            Worktree { base, start: start.clone(), ..none() },
+        )
+    }
+
+    /// Makes one that begins at `commit`. Only the base and start of `from` count.
+    fn add_worktree_at(
+        &self,
+        folder: &Path,
+        name: &str,
+        commit: &str,
+        from: Worktree,
+    ) -> Result<Worktree> {
         for number in 1..1000 {
             let name = if number == 1 { name.to_owned() } else { format!("{name}-{number}") };
             let (path, branch) = (folder.join(&name), format!("mustercode/{name}"));
@@ -124,8 +120,8 @@ impl Git<'_> {
                 continue;
             }
             let text = path.to_str().context("the folder's path is not valid text")?;
-            self.run(&["worktree", "add", "--quiet", "--no-track", "-b", &branch, text, &start])?;
-            return Ok(Worktree { path, branch, base, start });
+            self.run(&["worktree", "add", "--quiet", "--no-track", "-b", &branch, text, commit])?;
+            return Ok(Worktree { path, branch, ..from });
         }
         bail!("there are too many worktrees named {name}")
     }
@@ -145,11 +141,15 @@ impl Git<'_> {
         Ok(())
     }
 
-    /// What to compare with and go back to.
+    /// What to compare with and go back to. It can be a branch of a server.
     fn base(&self, worktree: &Worktree) -> Result<String> {
-        let branch = format!("refs/heads/{}", worktree.base);
-        let exists = self.succeeds(&["rev-parse", "--verify", "--quiet", &branch])?;
-        Ok(if exists { branch } else { worktree.start.clone() })
+        for place in ["heads", "remotes"] {
+            let branch = format!("refs/{place}/{}", worktree.base);
+            if self.succeeds(&["rev-parse", "--verify", "--quiet", &branch])? {
+                return Ok(branch);
+            }
+        }
+        Ok(worktree.start.clone())
     }
 
     pub fn unfinished(&self, worktree: &Worktree) -> Result<Unfinished> {
@@ -358,11 +358,145 @@ impl Git<'_> {
     /// files, and [`Git::changes`] lists them.
     pub fn update(&self, worktree: &Worktree) -> Result<()> {
         let base = self.base(worktree)?;
+        if let Some((remote, branch)) =
+            base.strip_prefix("refs/remotes/").and_then(|name| name.split_once('/'))
+        {
+            self.fetch(remote, &format!("+refs/heads/{branch}:{base}"))?;
+        }
         let result = self.run(&["merge", "--quiet", "--no-edit", &base]);
         if result.is_err() && !self.conflicts()?.is_empty() {
             return Ok(());
         }
         result.map(drop)
+    }
+
+    // Servers
+
+    /// The server that the project is on, and its address.
+    pub fn remote(&self) -> Result<(String, Vec<String>)> {
+        let remotes = self.run(&["remote"])?;
+        let mut remotes = remotes.lines();
+        let first = remotes.next().context("this project is not connected to a server")?;
+        let name = if first == "origin" || remotes.any(|name| name == "origin") {
+            "origin"
+        } else {
+            first
+        };
+        // As it is written, and with the user's own short forms replaced.
+        let written = self.line(&["config", "--get", &format!("remote.{name}.url")]);
+        let full = self.line(&["remote", "get-url", "--", name]);
+        Ok((name.to_owned(), [written, full].into_iter().flatten().collect()))
+    }
+
+    /// What the server calls a base branch. `None` if it is not a branch.
+    pub fn server_name(&self, base: &str) -> Result<Option<String>> {
+        if self.has_branch(base)? {
+            return Ok(Some(base.to_owned()));
+        }
+        let remote = format!("refs/remotes/{base}");
+        let known = self.succeeds(&["show-ref", "--verify", "--quiet", &remote])?;
+        let name = base.split_once('/').filter(|_| known);
+        Ok(name.map(|(_, name)| name.to_owned()))
+    }
+
+    pub fn head(&self) -> Result<String> {
+        self.line(&["rev-parse", "HEAD"])
+    }
+
+    pub fn is_clean(&self) -> Result<bool> {
+        Ok(self.changed_files()? == 0)
+    }
+
+    /// Never replaces commits on the server that we do not have.
+    pub fn push(&self, remote: &str, branch: &str) -> Result<()> {
+        self.check_branch(branch)?;
+        let to = format!("HEAD:refs/heads/{branch}");
+        self.run(&["push", "--quiet", "--set-upstream", remote, &to]).map(drop)
+    }
+
+    fn fetch(&self, remote: &str, reference: &str) -> Result<()> {
+        self.run(&["fetch", "--quiet", "--no-tags", remote, reference]).map(drop)
+    }
+
+    /// Brings what is new into the branch that is checked out, if that needs
+    /// no merge.
+    pub fn pull(&self) -> Result<()> {
+        self.run(&["pull", "--quiet", "--ff-only"]).map(drop)
+    }
+
+    /// A worktree with the commits of a merge request.
+    pub fn add_merge_worktree(
+        &self,
+        folder: &Path,
+        name: &str,
+        reference: &str,
+        into: &str,
+    ) -> Result<Worktree> {
+        self.check_branch(into)?;
+        let (remote, _) = self.remote()?;
+        let base = format!("{remote}/{into}");
+        let kept = format!("refs/mustercode/{name}");
+        self.fetch(&remote, &format!("+refs/heads/{into}:refs/remotes/{base}"))?;
+        self.fetch(&remote, &format!("+{reference}:{kept}"))?;
+        let commit = self.line(&["rev-parse", &kept])?;
+        let start = self.line(&["merge-base", &format!("refs/remotes/{base}"), &commit])?;
+        let made = self.add_worktree_at(folder, name, &commit, Worktree { base, start, ..none() });
+        self.run(&["update-ref", "-d", &kept])?;
+        made
+    }
+
+    /// What the commits say, for a merge request.
+    pub fn proposal(&self, base: &str) -> Result<Proposal> {
+        let range = format!("{base}..HEAD");
+        let log =
+            self.run(&["log", "--reverse", "--no-merges", "--format=%s%x1f%b%x1e", &range])?;
+        let commits: Vec<_> = log
+            .split('\u{1e}')
+            .filter_map(|commit| commit.trim_start().split_once('\u{1f}'))
+            .collect();
+        Ok(match commits.as_slice() {
+            [] => Proposal::default(),
+            [(title, text)] => {
+                Proposal { title: (*title).to_owned(), text: text.trim().to_owned() }
+            }
+            [(title, _), ..] => Proposal {
+                title: (*title).to_owned(),
+                text: commits.iter().map(|(title, _)| format!("- {title}\n")).collect(),
+            },
+        })
+    }
+
+    /// The base as git knows it, for [`Git::proposal`].
+    pub fn base_of(&self, worktree: Option<&Worktree>, branch: &str) -> Result<String> {
+        match worktree {
+            Some(worktree) => self.base(worktree),
+            None => {
+                self.base(&Worktree { base: branch.to_owned(), start: "HEAD".into(), ..none() })
+            }
+        }
+    }
+
+    pub fn clone_to(&self, address: &str, folder: &Path) -> Result<()> {
+        let folder = folder.to_str().context("the folder's path is not valid text")?;
+        self.run(&["clone", "--quiet", "--config=core.symlinks=false", "--", address, folder])
+            .map(drop)
+    }
+
+    /// Files that differ from the last commit, new ones included.
+    pub fn edited(&self) -> Result<Vec<String>> {
+        let status = ["status", "--porcelain", "--no-renames", "--untracked-files=all", "-z"];
+        let list = self.run(&status)?;
+        Ok(list.split('\0').filter_map(|line| line.get(3..)).map(str::to_owned).collect())
+    }
+
+    /// Our commits come after what others have added in the meantime.
+    pub fn publish(&self) -> Result<()> {
+        let behind = self.run(&["pull", "--quiet", "--rebase"]);
+        if behind.is_err() {
+            let _ = self.run(&["rebase", "--abort"]);
+            behind.context("somebody else has changed the same page")?;
+        }
+        self.run(&["push", "--quiet"]).map(drop)
     }
 
     pub fn abort_merge(&self) -> Result<()> {
@@ -376,6 +510,9 @@ impl Git<'_> {
             bail!("commit the changes first");
         }
         let base = self.base(worktree)?;
+        if base.starts_with("refs/remotes/") {
+            bail!("{} is on the server; merge the task's merge request instead", worktree.base);
+        }
         let Some(name) = base.strip_prefix("refs/heads/") else {
             bail!("the branch {} is gone", worktree.base);
         };
@@ -400,6 +537,11 @@ impl Git<'_> {
             }
         }
     }
+}
+
+fn none() -> Worktree {
+    let empty = String::new;
+    Worktree { path: PathBuf::new(), branch: empty(), base: empty(), start: empty() }
 }
 
 /// A name for a folder and a branch, from what the user called the task.
@@ -647,7 +789,7 @@ mod tests {
             std::fs::write(main.join(name), format!("{name} line\n").repeat(70_000)).unwrap();
         }
         let changes = repository.git(&main).changes(None, &Against::Base).unwrap();
-        assert!(changes.cut && changes.patch.len() as u64 <= MAX_PATCH);
+        assert!(changes.cut && changes.patch.len() <= MAX_PATCH);
         assert!(changes.patch.contains("+++ b/b\n") && !changes.patch.contains("+++ b/d\n"));
         assert!(changes.patch.ends_with("+b line\n"));
     }

@@ -1,7 +1,8 @@
 //! The user's settings for the daemon, from `config.toml`.
 
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
+use mustercode_protocol::ForgeKind;
 use serde::Deserialize;
 
 /// The window keeps its settings in the same file, so unknown ones are fine.
@@ -13,11 +14,33 @@ pub struct Settings {
     /// Run this instead of the system's notifications. It gets a title and a
     /// text as two more arguments.
     pub notify_command: Vec<String>,
+    /// Which servers with a name of their own are GitHub or GitLab.
+    #[serde(deserialize_with = "forges")]
+    pub forges: BTreeMap<String, ForgeKind>,
+    /// Seconds between two looks at a pipeline that is running.
+    pub pipeline_interval: u64,
+}
+
+fn forges<'de, D: serde::Deserializer<'de>>(
+    from: D,
+) -> Result<BTreeMap<String, ForgeKind>, D::Error> {
+    let written = BTreeMap::<String, String>::deserialize(from)?;
+    let kind = |name: &str| match name.to_lowercase().as_str() {
+        "github" => Some(ForgeKind::GitHub),
+        "gitlab" => Some(ForgeKind::GitLab),
+        _ => None,
+    };
+    Ok(written.iter().filter_map(|(host, name)| Some((host.to_lowercase(), kind(name)?))).collect())
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { notifications: true, notify_command: vec![] }
+        Self {
+            notifications: true,
+            notify_command: vec![],
+            forges: BTreeMap::new(),
+            pipeline_interval: 30,
+        }
     }
 }
 

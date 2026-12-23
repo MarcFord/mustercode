@@ -177,6 +177,8 @@ pub mod tests {
             name: None,
             worktree: None,
             review: Default::default(),
+            issue: None,
+            merge: None,
         };
         Overview {
             projects: vec![Project { path: "/b".into() }, Project { path: "/a".into() }],

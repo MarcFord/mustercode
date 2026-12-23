@@ -7,8 +7,10 @@ pub mod agents;
 mod core;
 mod detect;
 pub mod environment;
+mod forge;
 mod git;
 mod history;
+mod merges;
 mod notify;
 pub mod platform;
 mod prompts;
@@ -18,6 +20,7 @@ mod server;
 mod settings;
 mod store;
 mod terminal;
+mod tool;
 mod track;
 
 use std::{
