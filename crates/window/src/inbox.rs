@@ -60,7 +60,7 @@ impl Workspace {
         let color = state_color(session.state, cx);
         let theme = cx.theme();
         let place = self.overview.task(session.task).map_or(String::new(), |task| {
-            let project = Project { path: task.project.clone() }.name();
+            let project = Project::at(task.project.clone()).name();
             format!("{project} · {}", self.overview.task_title(task))
         });
         let what = match session.asks.first() {

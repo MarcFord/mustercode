@@ -412,6 +412,7 @@ fn programs_in_a_session_can_look_but_not_control() {
         &["prompt", "1", "x"],
         &["close", "1"],
         &["new", "--", "sh"],
+        &["copies", ".env"],
         &["daemon", "stop"],
     ] {
         let output = inside(arguments);
@@ -641,6 +642,41 @@ fn an_agent_works_in_its_own_worktree_until_its_work_has_landed() {
 }
 
 #[test]
+fn new_tasks_get_only_the_ignored_files_that_the_user_chose() {
+    let daemon = Daemon::new();
+    let project = daemon.repository();
+    std::fs::write(project.join(".gitignore"), ".env*\n").unwrap();
+    daemon.git(&project, &["add", "."]);
+    daemon.git(&project, &["commit", "--quiet", "--message=ignore"]);
+    std::fs::write(project.join(".env"), "KEY=1\n").unwrap();
+    std::fs::write(project.join(".env.live"), "KEY=2\n").unwrap();
+    daemon.run(&["daemon", "start"]);
+    let cwd = project.to_str().unwrap();
+    let new = || {
+        daemon.run(&["new", "--worktree", "--cwd", cwd, "--", shell()]);
+        daemon.overview().tasks.pop().unwrap().worktree.unwrap().path
+    };
+    assert!(!new().join(".env").exists());
+
+    assert_eq!(daemon.run_in(&project, &["copies", ".env"]), "");
+    assert_eq!(daemon.run_in(&project, &["copies"]), ".env");
+    // The choice outlives the daemon.
+    daemon.run(&["daemon", "stop"]);
+    daemon.run(&["daemon", "start"]);
+    let tree = new();
+    assert_eq!(std::fs::read_to_string(tree.join(".env")).unwrap(), "KEY=1\n");
+    assert!(!tree.join(".env.live").exists());
+
+    let mut wrong = daemon.command(&["copies", "a.txt"]);
+    let output = wrong.current_dir(&project).output().unwrap();
+    assert!(text(&output.stderr).contains("a.txt is not a file in the project that git ignores"));
+    let mut outside = daemon.command(&["copies", "../gitconfig"]);
+    assert!(!outside.current_dir(&project).output().unwrap().status.success());
+    daemon.run_in(&project, &["copies", "--none"]);
+    assert!(!new().join(".env").exists());
+}
+
+#[test]
 fn unfinished_work_is_kept_or_removed_only_when_asked() {
     let daemon = Daemon::new();
     let project = daemon.repository();
@@ -856,8 +892,14 @@ fn a_merge_request_is_reviewed_in_a_worktree() {
     ]);
     std::fs::write(daemon.path().join("programs/forge.json"), answers.to_string()).unwrap();
     let cwd = project.to_str().unwrap();
+    // The code of others could read a copy.
+    std::fs::write(project.join(".git/info/exclude"), ".env\n").unwrap();
+    std::fs::write(project.join(".env"), "KEY=1\n").unwrap();
+    daemon.run(&["daemon", "start"]);
+    daemon.run_in(&project, &["copies", ".env"]);
     daemon.run(&["new", "--mr", "5", "--cwd", cwd, "--", shell()]);
     let task = daemon.overview().tasks.remove(0);
+    assert!(!task.worktree.as_ref().unwrap().path.join(".env").exists());
     assert_eq!(task.worktree.as_ref().unwrap().base, "origin/main");
     let changes = daemon.changes(1);
     assert!(changes.patch.contains("+2") && !changes.patch.contains("new"), "{}", changes.patch);

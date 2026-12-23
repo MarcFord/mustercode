@@ -2,7 +2,7 @@
 
 // The window library has a "test" of its own.
 use core::prelude::v1::test;
-use std::{rc::Rc, sync::mpsc};
+use std::{path::PathBuf, rc::Rc, sync::mpsc};
 
 use gpui_kit::{test::TestWindowExt as _, *};
 use mustercode_protocol::{
@@ -803,6 +803,27 @@ fn a_new_issue_never_goes_to_a_guessed_project(cx: &mut TestAppContext) {
     test.asked();
     test.run(Command::Pull, cx);
     assert!(test.asked().contains(&Request::Pull { project: "/a".into() }));
+}
+
+#[gpui_kit::test]
+fn only_chosen_files_are_copied_to_new_tasks(cx: &mut TestAppContext) {
+    let test = Test::new(three(), cx);
+    test.run(Command::Copies, cx);
+    let files = vec![".env".to_owned(), "web/.env".to_owned()];
+    let project = PathBuf::from("/a");
+    let asks = Request::Ignored { project: project.clone() };
+    test.answer(|request| *request == asks, Response::Files(files.clone()), cx);
+    assert!(!test.asked().iter().any(|r| matches!(r, Request::SetCopies { .. })));
+    // The list stays open for more.
+    test.press("enter", cx);
+    let set =
+        |files: &[String]| Request::SetCopies { project: project.clone(), files: files.into() };
+    assert!(test.asked().contains(&set(&files[..1])));
+    test.press("down", cx);
+    test.press("enter", cx);
+    assert!(test.asked().contains(&set(&files)));
+    test.press("enter", cx);
+    assert!(test.asked().contains(&set(&files[1..])));
 }
 
 #[gpui_kit::test]

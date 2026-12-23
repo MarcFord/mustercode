@@ -36,6 +36,11 @@ can work on one project. Use `--here` with `mustercode new`, or the choice in th
 window's list, to work in the project's own folder. The new folder has only what
 is committed: not your uncommitted changes, and not ignored files such as `.env`.
 
+If your project needs such files, choose them with "Choose ignored files" in the
+command list, or with `mustercode copies .env`. New tasks of that project then get
+a copy, **and their agents can read it**. This is off until you choose a file. A
+task for a merge request never gets one, because its code may be from others.
+
 Ctrl+Shift+L (Cmd+Shift+L) opens the review next to the agent. In it:
 
 | Key | |

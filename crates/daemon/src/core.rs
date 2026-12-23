@@ -5,7 +5,7 @@
 
 use std::{
     collections::BTreeMap,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -17,7 +17,7 @@ use anyhow::{Context as _, Result, bail};
 use mustercode_protocol::{
     Agent, Ask, Content, DIR_VARIABLE, Frame, Kind, Leftover, Overview, PastPrompt, Paths, Project,
     Report, Review, SESSION_VARIABLE, SessionId, SessionInfo, SessionSpec, State, TaskId, TaskInfo,
-    TerminalSize, TopicId,
+    TerminalSize, TopicId, Worktree,
 };
 
 use crate::{
@@ -336,7 +336,7 @@ impl Daemon {
                 }
                 let looking = self.clients.are_looking_at(*id);
                 if !looking && let Some(task) = tasks.get(&session.task) {
-                    news.extend(session.news(&Project { path: task.project.clone() }));
+                    news.extend(session.news(&Project::at(task.project.clone())));
                 }
                 if looking {
                     session.tracker.seen();
@@ -465,7 +465,9 @@ impl Daemon {
         };
         let folder = self.worktrees_of(&project)?;
         let name = spec.name.as_deref().and_then(slug).unwrap_or_else(|| format!("task-{id}"));
-        let worktree = Some(git.add_worktree(&folder, &name)?);
+        let worktree = git.add_worktree(&folder, &name)?;
+        self.copy_ignored(&git, &worktree);
+        let worktree = Some(worktree);
         let task = TaskInfo {
             id,
             name: spec.name.clone(),
@@ -1024,6 +1026,46 @@ impl Daemon {
         Ok(())
     }
 
+    pub fn ignored(&self, project: &Path) -> Result<Vec<String>> {
+        Git { dir: &project_of(project), environment: self.environment() }.ignored()
+    }
+
+    /// Sets which ignored files the project's new tasks get a copy of.
+    pub fn set_copies(&self, project: &Path, files: Vec<String>) -> Result<()> {
+        let path = project_of(project);
+        let git = Git { dir: &path, environment: self.environment() };
+        let ignored = git.only_ignored(&files)?;
+        for file in &files {
+            let inside = |part| matches!(part, Component::Normal(_));
+            if !Path::new(file).components().all(inside) || !ignored.contains(file) {
+                bail!("{file} is not a file in the project that git ignores");
+            }
+        }
+        self.open_project(&path)?;
+        {
+            let mut sessions = lock(&self.sessions);
+            if let Some(project) = sessions.projects.iter_mut().find(|p| p.path == path) {
+                project.copies = files;
+            }
+        }
+        self.save();
+        self.publish();
+        Ok(())
+    }
+
+    /// Not for a merge request: the code of others could read the copies.
+    pub fn copy_ignored(&self, git: &Git, worktree: &Worktree) {
+        let copies = {
+            let sessions = lock(&self.sessions);
+            let project = sessions.projects.iter().find(|project| project.path == git.dir);
+            project.map(|project| project.copies.clone()).unwrap_or_default()
+        };
+        let left = git.copy_ignored(&worktree.path, &copies);
+        if left > 0 {
+            crate::log(format_args!("a new task did not get {left} of its project's copies"));
+        }
+    }
+
     pub fn close_project(&self, path: &Path) -> Result<()> {
         {
             let mut sessions = lock(&self.sessions);
@@ -1104,7 +1146,7 @@ impl Sessions {
 
     fn open_project(&mut self, path: PathBuf) {
         if self.projects.iter().all(|project| project.path != path) {
-            self.projects.push(Project { path });
+            self.projects.push(Project::at(path));
         }
     }
 

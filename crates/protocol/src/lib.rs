@@ -23,7 +23,7 @@ pub use system::*;
 pub use transport::*;
 
 /// Raised whenever a message changes in a way older peers cannot read.
-pub const PROTOCOL: u32 = 4;
+pub const PROTOCOL: u32 = 5;
 
 /// Set in the environment of every program the daemon starts.
 pub const SESSION_VARIABLE: &str = "MUSTERCODE_SESSION";
@@ -264,6 +264,15 @@ pub enum Request {
     CloseProject {
         path: PathBuf,
     },
+    /// Lists the project's files that git ignores, without whole folders.
+    Ignored {
+        project: PathBuf,
+    },
+    /// Which of those each new task gets a copy of. Its agents can read them.
+    SetCopies {
+        project: PathBuf,
+        files: Vec<String>,
+    },
     /// What the user is looking at, in a window that has the focus.
     Look {
         session: Option<SessionId>,
@@ -331,6 +340,8 @@ impl Request {
                 | Self::Pull { .. }
                 | Self::Wiki { .. }
                 | Self::PublishWiki { .. }
+                | Self::Ignored { .. }
+                | Self::SetCopies { .. }
         )
     }
 
@@ -425,9 +436,17 @@ pub struct Overview {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
     pub path: PathBuf,
+    /// Ignored files that each new task gets a copy of, such as ".env". Only
+    /// the user can choose them, because they can hold secrets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copies: Vec<String>,
 }
 
 impl Project {
+    pub fn at(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into(), copies: vec![] }
+    }
+
     pub fn name(&self) -> String {
         let name = self.path.file_name().unwrap_or(self.path.as_os_str());
         name.to_string_lossy().into_owned()

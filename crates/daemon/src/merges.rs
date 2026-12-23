@@ -130,6 +130,7 @@ impl Daemon {
             let short = slug(&format!("{} {title}", id.number));
             let short = short.unwrap_or_else(|| format!("issue-{}", id.number));
             let worktree = git.add_worktree(&folder, &short)?;
+            self.copy_ignored(&git, &worktree);
             let draft = brief_on_topic(&forge, &found);
             return Ok(Beginning { name, worktree, issue: Some(id.number), merge: None, draft });
         };
@@ -150,7 +151,7 @@ impl Daemon {
     }
 
     pub fn worktrees_of(&self, project: &Path) -> Result<PathBuf> {
-        let folder = self.paths.worktrees.join(Project { path: project.to_owned() }.name());
+        let folder = self.paths.worktrees.join(Project::at(project.to_owned()).name());
         std::fs::create_dir_all(&folder).context("could not make the worktree's folder")?;
         Ok(folder)
     }
@@ -412,7 +413,7 @@ impl Daemon {
         let branch = task.worktree.map(|tree| tree.branch);
         let name = task.name.or(branch).unwrap_or_else(|| format!("Task {id}"));
         let name: String = name.chars().filter(|c| !c.is_control()).take(200).collect();
-        let project = Project { path: task.project }.name();
+        let project = Project::at(task.project).name();
         let notification = Notification {
             title: format!("{name} · {project}"),
             text: format!("Pipeline: {}", state.label()),

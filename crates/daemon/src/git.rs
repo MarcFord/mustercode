@@ -334,6 +334,51 @@ impl Git<'_> {
         Ok(files)
     }
 
+    /// Files that git ignores. A folder that it ignores as a whole, such as
+    /// that of a build, is left out.
+    pub fn ignored(&self) -> Result<Vec<String>> {
+        let arguments =
+            ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"];
+        let list = self.run(&arguments)?;
+        // The last one can be cut off, or empty.
+        let mut files: Vec<_> = list.split('\0').map(str::to_owned).collect();
+        files.pop();
+        files.retain(|file| !file.ends_with('/'));
+        files.sort_unstable();
+        Ok(files)
+    }
+
+    /// Those that git ignores here. A tracked file is not ignored.
+    pub fn only_ignored(&self, files: &[String]) -> Result<Vec<String>> {
+        if files.is_empty() {
+            return Ok(vec![]);
+        }
+        let arguments = ["check-ignore", "-z", "--stdin"];
+        let answer = self.ask(None, &arguments, &(files.join("\0") + "\0"))?;
+        // It also fails when there are none, but then says nothing.
+        if !answer.ok && !answer.error.is_empty() {
+            bail!("{}", answer.error);
+        }
+        let list = String::from_utf8_lossy(&answer.output);
+        Ok(list.split('\0').filter(|file| !file.is_empty()).map(str::to_owned).collect())
+    }
+
+    /// Copies these files into the worktree, and returns how many were left
+    /// out. One that git does not ignore there is: a commit would have it.
+    pub fn copy_ignored(&self, worktree: &Path, files: &[String]) -> usize {
+        let there = Git { dir: worktree, environment: self.environment };
+        let ignored = there.only_ignored(files).unwrap_or_default();
+        let copy = |file: &String| {
+            let (from, to) = (self.dir.join(file), worktree.join(file));
+            if !from.is_file() || to.symlink_metadata().is_ok() {
+                return false;
+            }
+            let folder = to.parent().is_some_and(|folder| std::fs::create_dir_all(folder).is_ok());
+            folder && std::fs::copy(from, to).is_ok()
+        };
+        files.len() - ignored.iter().filter(|file| copy(file)).count()
+    }
+
     fn check_branch(&self, name: &str) -> Result<()> {
         if name.starts_with('-') || !self.succeeds(&["check-ref-format", "--branch", name])? {
             bail!("{name:?} is not a name for a branch");
@@ -617,6 +662,36 @@ mod tests {
         let mut parts = patch.split("\n@@ ");
         let header = parts.next().unwrap().to_owned();
         (header, parts.map(|part| format!("\n@@ {}\n", part.trim_end_matches('\n'))).collect())
+    }
+
+    #[test]
+    fn copies_only_what_is_ignored_in_the_worktree_too() {
+        let repository = Repository::with_commit();
+        let main = repository.main();
+        std::fs::write(main.join(".gitignore"), ".env\n/build/\n*.key\n").unwrap();
+        repository.git(&main).commit("ignore", true).unwrap();
+        std::fs::create_dir_all(main.join("build")).unwrap();
+        std::fs::create_dir_all(main.join("web")).unwrap();
+        for file in [".env", "build/big", "web/.env", "web/page", "new.local"] {
+            std::fs::write(main.join(file), file).unwrap();
+        }
+        // This one is ignored only here, not in what the task gets.
+        std::fs::write(main.join(".gitignore"), ".env\n/build/\n*.key\nnew.local\n").unwrap();
+        let git = repository.git(&main);
+        assert_eq!(git.ignored().unwrap(), [".env", "new.local", "web/.env"]);
+
+        let tree = repository.worktree();
+        let files = [".env", "web/.env", "new.local", "a.txt", "gone.key"].map(String::from);
+        assert_eq!(git.copy_ignored(&tree.path, &files), 3);
+        let read = |file: &str| std::fs::read_to_string(tree.path.join(file));
+        assert_eq!(read(".env").unwrap(), ".env");
+        assert_eq!(read("web/.env").unwrap(), "web/.env");
+        assert!(read("new.local").is_err());
+        assert!(!repository.git(&tree.path).files().unwrap().iter().any(|f| f.contains("env")));
+        // A copy never replaces what is there.
+        std::fs::write(tree.path.join(".env"), "changed").unwrap();
+        git.copy_ignored(&tree.path, &files);
+        assert_eq!(read(".env").unwrap(), "changed");
     }
 
     #[test]

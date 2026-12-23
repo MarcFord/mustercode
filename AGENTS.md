@@ -80,6 +80,8 @@ Low memory use and speed guide every decision. This is why we use Rust.
   untrusted.
 - Text from GitHub or GitLab reaches an agent only as a draft that the user
   sends. Never load images from it.
+- Ignored files such as `.env` go into a worktree only if the user chose them for
+  that project, and never into that of a merge request.
 - Never delete a worktree or branch with unmerged or uncommitted work without
   asking the user.
 

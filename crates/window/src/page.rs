@@ -589,7 +589,7 @@ impl Page {
             .child(div().flex_1().min_w(px(80.)).px_2().text_sm().truncate().child(format!(
                 "{} · {}",
                 self.name(),
-                Project { path: self.project.clone() }.name()
+                Project::at(self.project.clone()).name()
             )))
             .children(buttons)
             .child(button("close-page", "✕", Command::CloseSide).ghost())

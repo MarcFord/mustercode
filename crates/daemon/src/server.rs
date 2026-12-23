@@ -385,6 +385,8 @@ fn handle(
         Request::PublishWiki { project } => daemon.publish_wiki(&project)?,
         Request::OpenProject { path } => daemon.open_project(&path)?,
         Request::CloseProject { path } => daemon.close_project(&path)?,
+        Request::Ignored { project } => return Ok(Response::Files(daemon.ignored(&project)?)),
+        Request::SetCopies { project, files } => daemon.set_copies(&project, files)?,
         Request::Look { session } => {
             client.update(|pending| pending.looking = session);
             if let Some(session) = session {

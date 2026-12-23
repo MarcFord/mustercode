@@ -71,7 +71,7 @@ impl OverviewExt for Overview {
     }
 
     fn ordered_tasks(&self) -> Vec<&TaskInfo> {
-        self.projects.iter().flat_map(|Project { path }| self.tasks_of(path)).collect()
+        self.projects.iter().flat_map(|Project { path, .. }| self.tasks_of(path)).collect()
     }
 
     fn task_title(&self, task: &TaskInfo) -> String {
@@ -181,7 +181,7 @@ pub mod tests {
             merge: None,
         };
         Overview {
-            projects: vec![Project { path: "/b".into() }, Project { path: "/a".into() }],
+            projects: vec![Project::at("/b"), Project::at("/a")],
             tasks: tasks.into_iter().map(task).collect(),
             sessions,
         }

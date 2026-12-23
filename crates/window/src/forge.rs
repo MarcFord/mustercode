@@ -42,7 +42,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let what = if kind == TopicKind::Issue { "Issues" } else { "Merge requests" };
-        let name = Project { path: project.clone() }.name();
+        let name = Project::at(project.clone()).name();
         let mut title = match search.closed {
             true => format!("Closed {} of {name}", what.to_lowercase()),
             false => format!("{what} of {name}"),
@@ -455,7 +455,7 @@ impl Workspace {
     // The wiki
 
     fn pick_wiki(&mut self, project: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let title = format!("Wiki of {}", Project { path: project.clone() }.name());
+        let title = format!("Wiki of {}", Project::at(project.clone()).name());
         let picker = Picker::new(title.clone(), "Loading…", window, cx);
         self.open_picker(picker, window, cx);
         let this = cx.weak_entity();
@@ -479,7 +479,7 @@ impl Workspace {
     }
 
     fn publish_wiki(&mut self, project: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let name = Project { path: project.clone() }.name();
+        let name = Project::at(project.clone()).name();
         let title = format!("Put your changes on the wiki of {name}?");
         let request = Request::PublishWiki { project };
         self.confirm_request(title, "Publish them", request, window, cx);

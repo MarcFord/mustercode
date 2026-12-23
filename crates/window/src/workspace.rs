@@ -769,7 +769,7 @@ impl Workspace {
             return self.pick_folder(window, cx);
         };
         self.ask_agents(cx);
-        let name = Project { path: project.clone() }.name();
+        let name = Project::at(project.clone()).name();
         let in_git = project.join(".git").exists();
         let title = match own && in_git {
             true => format!("New task in {name}. An agent gets a branch and folder of its own"),
@@ -870,6 +870,60 @@ impl Workspace {
         };
         let choices = self.overview.projects.iter().map(choice).collect();
         let picker = Picker::new(title, "Choose a project", window, cx);
+        self.open_picker(picker.choices(choices), window, cx);
+    }
+
+    /// Asks which ignored files the project's new tasks get a copy of.
+    fn pick_copies(&mut self, project: PathBuf, _: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.weak_entity();
+        let request = Request::Ignored { project: project.clone() };
+        self.link.ask(request, move |answer, window, cx| {
+            let Response::Files(mut files) = answer else { return };
+            let _ = this.update(cx, |this, cx| {
+                let known = this.overview.projects.iter().find(|other| other.path == project);
+                let copies = known.map(|known| known.copies.clone()).unwrap_or_default();
+                files.extend(
+                    copies.iter().filter(|copy| !files.contains(copy)).cloned().collect::<Vec<_>>(),
+                );
+                this.show_copies(project, files, copies, window, cx);
+            });
+        });
+    }
+
+    fn show_copies(
+        &mut self,
+        project: PathBuf,
+        files: Vec<String>,
+        copies: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = Project::at(project.clone()).name();
+        if files.is_empty() {
+            return self.report(format!("{name} has no files that git ignores"), cx);
+        }
+        let choice = |file: &String| {
+            let copied = copies.contains(file);
+            let (project, files, file) = (project.clone(), files.clone(), file.clone());
+            let mut copies = copies.clone();
+            Choice::new(file.clone(), {
+                match copied {
+                    true => copies.retain(|copy| *copy != file),
+                    false => copies.push(file),
+                }
+                move |this, window, cx| {
+                    let (project, copies) = (project.clone(), copies.clone());
+                    let request =
+                        Request::SetCopies { project: project.clone(), files: copies.clone() };
+                    this.link.send(request);
+                    this.show_copies(project, files.clone(), copies, window, cx);
+                }
+            })
+            .detail(copied.then_some("new tasks get a copy"))
+        };
+        let title = format!("New tasks of {name} get a copy of these. Agents can read them");
+        let choices = files.iter().map(choice).collect();
+        let picker = Picker::new(title, "Choose a file to add or remove it", window, cx);
         self.open_picker(picker.choices(choices), window, cx);
     }
 
@@ -1176,7 +1230,7 @@ impl Workspace {
         let tasks = self.overview.ordered_tasks();
         let choice = |task: &&mustercode_protocol::TaskInfo| {
             let id = task.id;
-            let project = Project { path: task.project.clone() }.name();
+            let project = Project::at(task.project.clone()).name();
             let title = self.overview.task_title(task);
             Choice::new(format!("{project} · {title}"), move |this, window, cx| {
                 this.go_to(id, window, cx);
@@ -1260,6 +1314,13 @@ impl Workspace {
                 self.pick_project("Close a project", window, cx, |this, path, _, _| {
                     this.link.send(Request::CloseProject { path });
                 });
+            }
+            Command::Copies => {
+                let title = "Choose the ignored files that new tasks get";
+                match self.sure_project() {
+                    Some(project) => self.pick_copies(project, window, cx),
+                    None => self.pick_project(title, window, cx, Self::pick_copies),
+                }
             }
             Command::RenameTask => {
                 let Some(task) = self.task.and_then(|task| self.overview.task(task)) else {

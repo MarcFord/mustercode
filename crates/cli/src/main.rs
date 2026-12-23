@@ -13,9 +13,9 @@ use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand};
 use mustercode_daemon::{agents, environment, platform};
 use mustercode_protocol::{
-    Against, CheckState, Client, Content, Event, Item, Kind, Leftover, Outcome, Overview, Proposal,
-    Request, Response, Screen, Search, SessionId, SessionInfo, SessionSpec, State, TaskId,
-    TerminalSize, TopicId, TopicKind, Transcript, own_session,
+    Against, CheckState, Client, Content, Event, Item, Kind, Leftover, Outcome, Overview, Project,
+    Proposal, Request, Response, Screen, Search, SessionId, SessionInfo, SessionSpec, State,
+    TaskId, TerminalSize, TopicId, TopicKind, Transcript, own_session,
 };
 
 /// Run and watch many coding agents. Without a command, lists the sessions.
@@ -145,6 +145,17 @@ enum Command {
         /// Remove them, even with work that is not committed or merged
         #[arg(long)]
         discard: bool,
+    },
+    /// Give this project's new tasks a copy of ignored files, such as `.env`
+    ///
+    /// Agents can read the copies. A task for a merge request gets none. Without
+    /// files, prints which ones are copied.
+    Copies {
+        /// All of them, as seen from the project's top folder
+        files: Vec<String>,
+        /// Copy no files any more
+        #[arg(long, conflicts_with = "files")]
+        none: bool,
     },
     /// List this project's issues on GitHub or GitLab
     Issues {
@@ -403,6 +414,24 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Push { task } => ask(Request::Push { task }).map(drop),
+        Command::Copies { files, none } => {
+            let project = std::env::current_dir()?;
+            if none || !files.is_empty() {
+                return ask(Request::SetCopies { project, files }).map(drop);
+            }
+            let Response::Overview(overview) = ask(Request::Watch)? else {
+                bail!("unexpected answer");
+            };
+            // The innermost one, if one is in another.
+            let holds = |other: &&Project| project.starts_with(&other.path);
+            let all = overview.projects.iter().filter(holds);
+            let found = all.max_by_key(|other| other.path.as_os_str().len());
+            found
+                .iter()
+                .flat_map(|found| &found.copies)
+                .for_each(|file| println!("{}", safe(file)));
+            Ok(())
+        }
         Command::Pipeline { branch } => {
             let project = std::env::current_dir()?;
             let Response::Checks(checks) = ask(Request::Checks { project, branch })? else {

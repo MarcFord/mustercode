@@ -222,6 +222,10 @@ How it is built so far:
 - An agent gets a worktree and a branch, `mustercode/<task>`. Terminals and other
   commands share the project's folder. Worktrees are in our state folder, not in
   the project. They have only committed files, so `.env` and the like are missing.
+- The user can choose ignored files that a project's new tasks get a copy of. It
+  is off by default, kept in our state and never read from the repository, and
+  programs in a session cannot change it. A file is copied only if git ignores
+  it in the worktree too, and never into the worktree of a merge request.
 - The daemon runs the user's own git, so hooks, signing and settings apply.
   Looking at changes never touches the user's index.
 - A review shows at most 1 MB of changes, cut between files, and says so.
