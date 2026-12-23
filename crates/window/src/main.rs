@@ -6,11 +6,13 @@
 
 extern crate gpui_kit as gpui;
 
+mod code;
 mod commands;
 mod editor;
 mod forge;
 mod inbox;
 mod keys;
+mod language;
 mod link;
 mod model;
 mod page;
@@ -40,6 +42,9 @@ fn main() {
     let (link, messages) = Link::connect();
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
+        // A picture of the window alone would miss them.
+        #[cfg(feature = "driver")]
+        gpui_kit::base::set_popups_beyond_window(false, cx);
         commands::bind_keys(cx);
         let settings = Settings::load();
         settings.apply(cx);

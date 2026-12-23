@@ -67,6 +67,14 @@ fn language_server() {
         match message["method"].as_str().unwrap() {
             "initialize" => reply(json!({ "capabilities": { "hoverProvider": true } })),
             "textDocument/didOpen" => check(&params["textDocument"]["text"]),
+            // Says which file it was as a problem in that file's neighbour.
+            "workspace/didChangeWatchedFiles" => {
+                let uri = params["changes"][0]["uri"].as_str().unwrap();
+                let (folder, name) = uri.rsplit_once('/').unwrap();
+                let problem = json!({ "message": name, "severity": params["changes"][0]["type"] });
+                send(json!({ "jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+                    "params": { "uri": format!("{folder}/a.txt"), "diagnostics": [problem] } }));
+            }
             "textDocument/didChange" => check(&params["contentChanges"][0]["text"]),
             "textDocument/hover" => reply(json!({ "contents": "what it means" })),
             "shutdown" => reply(Value::Null),

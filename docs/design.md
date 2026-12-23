@@ -293,6 +293,17 @@ logged and visible, and chain length is limited.
   (Proposed), configurable per project.
 - Agents cannot prompt agents in another project.
 
+## Language servers
+
+- The daemon runs them, one for each task folder, so that two windows or a crash
+  of the window do not start them again. They end two minutes after the last file closes.
+- We watch no folders. The daemon compares the times of the project's files when
+  an agent ends its turn, a file opens or the window becomes active, and only
+  while a server runs. Then it tells the server what changed.
+- The window sends only the part of a text that changed.
+- A change to several files asks first. The review shows it like any other.
+- Actions that would make the server run a command are not offered.
+
 ## Stages
 
 0. **Prove it.** On Hyprland: a GPUI Kit window with a terminal, an editor and a

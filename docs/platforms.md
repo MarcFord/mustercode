@@ -20,9 +20,11 @@ Platform code is in `crates/daemon/src/platform` and `crates/protocol/src/system
   program. The code for that has not been used yet.
 - **macOS and Windows: use worktrees and the review by hand.** Their tests pass
   only in CI, and Windows has limits on the length of paths.
-- **All: try changes on GitHub and GitLab for real.** Reading was tried on public
-  projects, on Linux. Comments, merging and publishing were only tested against a
-  stand-in.
+- **All: publish a wiki for real.** Issues and merge requests were tried on GitHub
+  and GitLab, on Linux. Wikis were only tested against a stand-in.
+- **macOS and Windows: use language servers by hand.** On Linux, gopls, pyright
+  and typescript-language-server were tried. On Windows, npm installs servers as
+  `.cmd` files, which has not been tried.
 - **All: try input methods**, such as for Japanese, in the terminal and composer.
 - **All: a click on a notification does not open the window yet.**
 

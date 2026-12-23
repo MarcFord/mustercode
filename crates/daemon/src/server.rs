@@ -428,6 +428,7 @@ fn handle(
         Request::CloseDocument { task, path } => {
             daemon.close_document(task, &path, client.number)?;
         }
+        Request::FilesChanged { task } => daemon.files_changed(task)?,
         Request::AskLanguage { task, path, method, params } => {
             let answer = daemon.ask_language(task, &path, &method, params)?;
             return Ok(Response::Answer(answer));

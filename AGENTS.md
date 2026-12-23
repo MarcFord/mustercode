@@ -62,6 +62,10 @@ Low memory use and speed guide every decision. This is why we use Rust.
 - Only the daemon reaches GitHub and GitLab, by running the user's own `gh` and
   `glab` in `crates/daemon/src/forge`. Never read or store their tokens.
 - A request that runs git, `gh` or `glab` is slow: add it to `Request::is_slow`.
+- Only the daemon runs language servers, in `crates/daemon/src/language.rs`. Use
+  what the user has installed: never install or download one, and never take one
+  from the project's folder. Never let a server run a command or change a file by
+  itself, and start none for code from a fork before the user allows it.
 - After a restart, run again only shells and known agents, never other commands.
 - Do not use a terminal or agent while holding the session lock. See the note at
   the top of `crates/daemon/src/core.rs`.

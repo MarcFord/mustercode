@@ -66,6 +66,24 @@ mustercode land 1                   # move the base branch to the task's branch
 mustercode finish 1                 # close it, unless work would be lost
 ```
 
+## Code
+
+The editor uses the language servers that you have installed: `gopls`,
+`basedpyright` or `pyright`, `typescript-language-server`, `rust-analyzer`,
+and others. It installs none, and the head of a file says which one is missing.
+A server starts when you open a file that needs it, and ends two minutes after
+you close the last one. Code from someone else's fork gets one only when you allow it.
+
+| Key | |
+| --- | --- |
+| F12, Shift+F12 | Go to the definition, find where something is used |
+| Ctrl+Alt+Left (Ctrl+- on macOS) | Go back |
+| Ctrl+Space, F1 | Suggest what comes next, explain what is at the cursor |
+| Ctrl+. (Cmd+.) | Fixes that the server offers |
+| F2, Alt+Shift+F | Rename everywhere, format the file |
+| F8, Shift+F8 | Next problem, all problems |
+| Ctrl+Shift+. (Cmd+Shift+.) | Names in this file |
+
 ## GitHub and GitLab
 
 Mustercode uses the [`gh`](https://cli.github.com) and
@@ -131,6 +149,9 @@ font_size = 13
 notifications = true
 notify_command = ["my-notifier"]   # gets a title and a text as arguments
 pipeline_interval = 30    # seconds, while a pipeline of a task is running
+
+[languages]               # your own choice of server, by file ending
+py = ["pylsp"]
 
 [forges]                  # only for servers whose name does not say it
 "code.example.com" = "gitlab"

@@ -1040,7 +1040,26 @@ impl Daemon {
         // Whoever cannot push to the project has written the code.
         let ours = self.task(id)?.merge.is_none_or(|merge| merge.branch.is_some());
         let (chosen, environment) = (&self.settings.languages, self.environment());
-        self.languages.help(&folder, &file, ours || trusted, chosen, environment)
+        let help = self.languages.help(&folder, &file, ours || trusted, chosen, environment)?;
+        if matches!(help, Help::Ready { .. }) {
+            // A server that has just started has nothing to compare with yet.
+            self.files_changed(id)?;
+        }
+        Ok(help)
+    }
+
+    /// Finds out what agents and others have changed, only while it matters to
+    /// a language server. This takes the place of watching every folder.
+    pub fn files_changed(&self, id: TaskId) -> Result<()> {
+        let task = self.task(id)?;
+        let folder = real(task.worktree.as_ref().map_or(&task.project, |tree| &tree.path));
+        if self.languages.run_in(&folder) {
+            // Without git a server only learns of files that the user opens.
+            let git = Git { dir: &folder, environment: self.environment() };
+            let files = git.files().unwrap_or_default();
+            self.languages.look_again(&folder, &files);
+        }
+        Ok(())
     }
 
     pub fn open_document(

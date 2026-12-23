@@ -102,7 +102,12 @@ struct Server {
     /// Changes when it is ready, and when it has ended.
     changed: Condvar,
     last_id: AtomicU64,
+    /// The folder's files when they were last looked at.
+    files: Mutex<Option<Files>>,
 }
+
+/// Something that differs once a file does.
+type Files = HashMap<String, u64>;
 
 #[derive(Default)]
 struct Inner {
@@ -323,13 +328,38 @@ impl Languages {
         server.request(method, params, ANSWER_LIMIT)
     }
 
+    fn servers_in(&self, folder: &Path) -> Vec<Arc<Server>> {
+        let servers = lock(&self.servers);
+        let there = servers.iter().filter(|(key, _)| key.0 == folder);
+        there.map(|(_, server)| server.clone()).collect()
+    }
+
+    pub fn run_in(&self, folder: &Path) -> bool {
+        lock(&self.servers).keys().any(|key| key.0 == folder)
+    }
+
+    /// Tells the folder's servers which of its files are new, changed or gone.
+    pub fn look_again(&self, folder: &Path, files: &[String]) {
+        let stamp = |file: &String| {
+            let data = std::fs::metadata(folder.join(file)).ok()?;
+            let time = data.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+            Some((file.clone(), time.as_nanos() as u64 ^ data.len()))
+        };
+        let now: Files = files.iter().filter_map(stamp).collect();
+        for server in self.servers_in(folder) {
+            let mut files = lock(&server.files);
+            let changes = files.as_ref().map(|old| changes(folder, old, &now)).unwrap_or_default();
+            *files = Some(now.clone());
+            if !changes.is_empty() {
+                let params = json!({ "changes": changes });
+                server.notify("workspace/didChangeWatchedFiles", params);
+            }
+        }
+    }
+
     /// Ends the servers of a folder, before it is removed.
     pub fn end_in(&self, folder: &Path) {
-        let ended: Vec<_> = {
-            let servers = lock(&self.servers);
-            let there = servers.iter().filter(|(key, _)| key.0 == folder);
-            there.map(|(_, server)| server.clone()).collect()
-        };
+        let ended = self.servers_in(folder);
         ended.iter().for_each(|server| server.end());
         for server in ended {
             let going = |inner: &mut Inner| !inner.ended;
@@ -363,6 +393,18 @@ impl Languages {
     }
 }
 
+fn changes(folder: &Path, old: &Files, new: &Files) -> Vec<Value> {
+    let change =
+        |file: &String, kind: u8| json!({ "uri": file_uri(&folder.join(file)), "type": kind });
+    let gone = old.keys().filter(|file| !new.contains_key(*file)).map(|file| change(file, 3));
+    let other = new.iter().filter_map(|(file, stamp)| match old.get(file) {
+        None => Some(change(file, 1)),
+        Some(old) if old != stamp => Some(change(file, 2)),
+        Some(_) => None,
+    });
+    gone.chain(other).collect()
+}
+
 fn id(file: &Path) -> Value {
     json!({ "uri": file_uri(file) })
 }
@@ -389,6 +431,7 @@ impl Server {
             inner: Mutex::default(),
             changed: Condvar::new(),
             last_id: AtomicU64::new(0),
+            files: Mutex::default(),
         });
         std::thread::spawn(move || write(stdin, &messages));
         std::thread::spawn({
@@ -560,6 +603,8 @@ fn greeting(folder: &Path) -> Value {
             "workspace": {
                 "configuration": true,
                 "workspaceFolders": true,
+                // Then it does not watch the folder itself.
+                "didChangeWatchedFiles": { "dynamicRegistration": true },
                 "symbol": {},
                 "workspaceEdit": { "documentChanges": true },
             },
@@ -654,6 +699,25 @@ mod tests {
         let huge = b"content-length: 99999999999\r\n\r\n";
         assert!(receive(&mut &huge[..]).is_err());
         assert!(receive(&mut &b"X: 1\r\n\r\n"[..]).is_err());
+    }
+
+    #[test]
+    fn finds_what_changed() {
+        let files = |list: &[(&str, u64)]| -> Files {
+            list.iter().map(|(name, stamp)| ((*name).into(), *stamp)).collect()
+        };
+        let folder = Path::new(if cfg!(windows) { "C:\\x" } else { "/x" });
+        let old = files(&[("gone", 1), ("same", 1), ("other", 1)]);
+        let found = changes(folder, &old, &files(&[("same", 1), ("other", 2), ("new", 1)]));
+        let mut kinds: Vec<_> = found
+            .iter()
+            .map(|change| {
+                let name = change["uri"].as_str().unwrap().rsplit('/').next().unwrap();
+                (name.to_owned(), change["type"].as_u64().unwrap())
+            })
+            .collect();
+        kinds.sort();
+        assert_eq!(kinds, [("gone".into(), 3), ("new".into(), 1), ("other".into(), 2)]);
     }
 
     /// Needs gopls. Run it with `--ignored`.

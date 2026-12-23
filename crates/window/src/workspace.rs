@@ -11,6 +11,7 @@ use gpui_kit::{
         ActiveTheme as _, Selectable as _, Sizable as _, TitleBar,
         button::{Button, ButtonVariants as _},
         h_flex,
+        input::Position,
         resizable::{h_resizable, resizable_panel},
         v_flex,
     },
@@ -24,7 +25,7 @@ use mustercode_protocol::{
 
 use crate::{
     commands::{COMMANDS, Command, Run, key_text},
-    editor::{EditorEvent, FileEditor},
+    editor::{EditorEvent, FileEditor, Use},
     link::{FromDaemon, Link, Messages},
     model::{OverviewExt as _, is_agent, session_title, split_command, state_text},
     page::{Page, PageEvent, Subject, Unsent},
@@ -46,10 +47,13 @@ pub enum Side {
     #[default]
     Closed,
     Review,
-    /// A file, and the line to begin at.
-    File(String, usize),
+    /// A file, and where to begin, as a language server counts it.
+    File(String, Position),
     /// Something from GitHub or GitLab, and the project it is part of.
     Page(PathBuf, Subject),
+    /// A file that is not the task's, such as a library, and the place. It
+    /// can only be read.
+    Outside(PathBuf, Position),
     /// A page of a wiki, to edit it.
     WikiFile(PathBuf),
 }
@@ -129,7 +133,9 @@ pub struct Workspace {
     pub page: Option<Entity<Page>>,
     unsent: Vec<Unsent>,
     /// With the folder that the file is in.
-    editor: Option<(PathBuf, Entity<FileEditor>)>,
+    pub editor: Option<(PathBuf, Entity<FileEditor>)>,
+    /// Where the user came from in the code.
+    pub trail: Vec<Side>,
     side_events: Option<Subscription>,
     /// The user was in the review or the file, not in a session.
     in_side: bool,
@@ -174,6 +180,7 @@ impl Workspace {
             page: None,
             unsent: vec![],
             editor: None,
+            trail: vec![],
             side_events: None,
             in_side: false,
             awaited: None,
@@ -261,7 +268,15 @@ impl Workspace {
                     pane.update(cx, |pane, cx| pane.show(content, cx));
                 }
             }
+            FromDaemon::Message(ServerMessage::Event(Event::Problems { task, path, problems })) => {
+                if let Some((_, editor)) = &self.editor
+                    && editor.read(cx).is(task, &path)
+                {
+                    editor.update(cx, |editor, cx| editor.show_problems(problems, cx));
+                }
+            }
             FromDaemon::Message(ServerMessage::Reply { id, result }) => {
+                let Some(result) = self.link.pass_on(id, result) else { return };
                 let then = self.link.answered(id);
                 match result {
                     // Now, because a newer one can come right after it.
@@ -277,6 +292,7 @@ impl Workspace {
             }
             FromDaemon::Lost(reason) => {
                 self.lost = true;
+                self.link.end();
                 self.report(reason, cx);
             }
         }
@@ -325,7 +341,7 @@ impl Workspace {
     }
 
     /// The files can be different now.
-    fn look_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn look_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(review) = &self.review {
             review.update(cx, |review, cx| review.refresh(cx));
         }
@@ -431,7 +447,7 @@ impl Workspace {
         if !matches!(side, Side::Page(..)) {
             self.drop_page(cx);
         }
-        if !matches!(side, Side::File(..) | Side::WikiFile(_)) {
+        if !matches!(side, Side::File(..) | Side::Outside(..) | Side::WikiFile(_)) {
             self.editor = None;
         }
         match (side, task) {
@@ -445,13 +461,18 @@ impl Workspace {
                     }
                 }
             }
-            (Side::File(name, line), Some(task)) => {
-                self.open_file(task.folder().to_owned(), name, line, window, cx);
+            (Side::File(name, at), Some(task)) => {
+                let folder = task.folder().to_owned();
+                self.open_file(folder, name, at, Use::Task(task.id), window, cx);
+            }
+            (Side::Outside(file, at), _) => {
+                let name = file.display().to_string();
+                self.open_file(PathBuf::new(), name, at, Use::Reading, window, cx);
             }
             (Side::WikiFile(file), _) => {
                 let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 let folder = file.parent().unwrap_or(&file).to_owned();
-                self.open_file(folder, name, 1, window, cx);
+                self.open_file(folder, name, Position::default(), Use::Writing, window, cx);
             }
             (Side::Page(project, subject), _) => {
                 let same = |page: &&Entity<Page>| {
@@ -487,7 +508,8 @@ impl Workspace {
         &mut self,
         folder: PathBuf,
         name: String,
-        line: usize,
+        at: Position,
+        what_for: Use,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -495,10 +517,20 @@ impl Workspace {
         if open.is_some_and(|(old, open)| *old == folder && open.read(cx).name == name) {
             return;
         }
-        match FileEditor::open(&folder, name.clone(), line, window, cx) {
+        let link = self.link.clone();
+        match FileEditor::open(&folder, name.clone(), at, what_for, link, window, cx) {
             Ok(editor) => {
-                self.side_events =
-                    Some(cx.subscribe(&editor, |_, _, _: &EditorEvent, cx| cx.notify()));
+                self.side_events = Some(cx.subscribe_in(
+                    &editor,
+                    window,
+                    |this, _, event, window, cx| match event {
+                        EditorEvent::Saved => cx.notify(),
+                        EditorEvent::Go(path, at) => this.go_to_place(path, *at, window, cx),
+                        EditorEvent::Change(edit, text) => {
+                            this.change_files(edit.clone(), text, window, cx);
+                        }
+                    },
+                ));
                 self.editor = Some((folder, editor));
             }
             Err(problem) => {
@@ -506,6 +538,16 @@ impl Workspace {
                 self.editor = None;
                 self.set_side(Side::Closed);
             }
+        }
+    }
+
+    /// What is next to the task, or in its place.
+    pub fn side(&self) -> Side {
+        match self.task {
+            Some(task) => {
+                self.layouts.get(&task).map_or(Side::Closed, |layout| layout.side.clone())
+            }
+            None => self.loose_side.clone(),
         }
     }
 
@@ -541,7 +583,8 @@ impl Workspace {
     ) {
         match event {
             ReviewEvent::Open(name, line) => {
-                self.open_side(Side::File(name.clone(), *line), window, cx)
+                let at = Position::new(line.saturating_sub(1) as u32, 0);
+                self.open_side(Side::File(name.clone(), at), window, cx)
             }
             ReviewEvent::Say(text) => self.report(text.clone(), cx),
             ReviewEvent::Send => self.send_comments(window, cx),
@@ -1143,7 +1186,7 @@ impl Workspace {
                 let choice = |file: &String| {
                     let name = file.clone();
                     Choice::new(name.clone(), move |this: &mut Self, window, cx| {
-                        this.open_side(Side::File(name.clone(), 1), window, cx);
+                        this.open_side(Side::File(name.clone(), Position::default()), window, cx);
                     })
                 };
                 matching(&files, query).map(choice).collect()
@@ -1406,6 +1449,17 @@ impl Workspace {
             | Command::KeepOurs
             | Command::KeepTheirs
             | Command::KeepBoth => self.in_review(command, window, cx),
+            Command::Definition
+            | Command::References
+            | Command::GoBack
+            | Command::Symbols
+            | Command::Complete
+            | Command::Explain
+            | Command::RenameSymbol
+            | Command::Format
+            | Command::Problems
+            | Command::NextProblem
+            | Command::Trust => self.run_code(command, window, cx),
             Command::Issues
             | Command::MergeRequests
             | Command::TaskMerge

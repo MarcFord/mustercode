@@ -303,6 +303,10 @@ pub enum Request {
         task: TaskId,
         path: String,
     },
+    /// Files of the task can be different now. Tells its language servers which.
+    FilesChanged {
+        task: TaskId,
+    },
     /// Asks a language server about an open file, in its own protocol.
     AskLanguage {
         task: TaskId,
@@ -380,6 +384,7 @@ impl Request {
                 | Self::Ignored { .. }
                 | Self::SetCopies { .. }
                 | Self::Help { .. }
+                | Self::FilesChanged { .. }
                 | Self::AskLanguage { .. }
         )
     }

@@ -18,8 +18,11 @@ driver = ["gpui-kit/driver"]
 anyhow.workspace = true
 async-channel = "2"
 gpui-kit.workspace = true
+# Already part of the window library.
+lsp-types = { version = "0.97", default-features = false }
 mustercode-protocol.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

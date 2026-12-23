@@ -680,6 +680,10 @@ fn a_language_server_knows_what_the_window_has_open() {
         problems(Request::ChangeDocument { task: 1, path: path(), edits }),
         serde_json::json!([])
     );
+    // What an agent writes is told once the window asks to look.
+    std::fs::write(project.join("b.txt"), "new").unwrap();
+    let found = problems(Request::FilesChanged { task: 1 });
+    assert_eq!((&found[0]["message"], &found[0]["severity"]), (&"b.txt".into(), &1.into()));
 
     let ask = |method: &str| Request::AskLanguage {
         task: 1,
@@ -712,6 +716,39 @@ fn a_language_server_knows_what_the_window_has_open() {
             }
         }
     });
+}
+
+/// A server can run what a project tells it to.
+#[test]
+fn code_from_a_fork_gets_no_language_server_by_itself() {
+    use serde_json::json;
+    let daemon = Daemon::new();
+    let project = daemon.on_forge("https://gitlab.com/", json!([]));
+    let commit = daemon.git(&project, &["rev-parse", "HEAD"]);
+    daemon.git(&project, &["push", "--quiet", "origin", "main:refs/merge-requests/5/head"]);
+    let merge = json!({ "iid": 5, "title": "Theirs", "state": "opened", "sha": commit,
+        "source_branch": "theirs", "target_branch": "main", "author": { "username": "bob" },
+        "source_project_id": 2, "target_project_id": 1, "description": "",
+        "diff_refs": { "base_sha": "b", "start_sha": "s", "head_sha": commit } });
+    let answers = json!([
+        ["merge_requests/5/discussions?", []],
+        ["merge_requests/5/approvals", {}],
+        ["merge_requests/5", merge],
+        ["projects/a%2Fb", { "default_branch": "main" }],
+    ]);
+    std::fs::write(daemon.path().join("programs/forge.json"), answers.to_string()).unwrap();
+    let server = daemon.fake("words");
+    let settings = std::fs::read_to_string(daemon.path().join("config.toml")).unwrap();
+    let settings = format!("{settings}\n[languages]\ntxt = ['{server}', 'lsp']\n");
+    std::fs::write(daemon.path().join("config.toml"), settings).unwrap();
+    daemon.run(&["new", "--mr", "5", "--cwd", project.to_str().unwrap(), "--", shell()]);
+    let help = |trusted| Request::Help { task: 1, path: "a.txt".into(), trusted };
+    let mut client = daemon.client();
+    let asks = |answer| matches!(answer, Response::Help(Help::NeedsTrust(_)));
+    let ready = |answer| matches!(answer, Response::Help(Help::Ready { .. }));
+    assert!(asks(daemon.ask(&mut client, help(false))));
+    assert!(ready(daemon.ask(&mut client, help(true))));
+    assert!(ready(daemon.ask(&mut client, help(false))));
 }
 
 #[test]

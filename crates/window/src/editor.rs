@@ -3,7 +3,7 @@
 //! It saves by itself shortly after the user stops typing, so that nothing is
 //! lost with the window. It never replaces what someone else has written.
 
-use std::{path::PathBuf, time::Duration};
+use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Duration};
 
 use gpui_kit::{
     component::{
@@ -11,14 +11,19 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         diff::DiffFile,
         h_flex,
-        input::{Editor, EditorState, InputEvent, Position},
+        input::{Editor, EditorState, InputEvent, Position, Rope},
         v_flex,
     },
     *,
 };
 
+use lsp_types::{Diagnostic, DiagnosticSeverity, TextEdit, WorkspaceEdit};
+use mustercode_protocol::{Help, Request, Response, TaskId, uri_file};
+
 use crate::{
     commands::{Command, Run},
+    language::{Actions, Document, Provider, apply, from_server, to_server},
+    link::Link,
     settings::TerminalFont,
 };
 
@@ -28,18 +33,37 @@ const MAX_FILE: u64 = 4 * 1024 * 1024;
 pub enum EditorEvent {
     /// The file on the disk is different now.
     Saved,
+    /// The user wants to see a place in a file.
+    Go(PathBuf, Position),
+    /// What a language server proposes, and the text that it is about.
+    Change(WorkspaceEdit, Rope),
+}
+
+/// Why a file is open.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Use {
+    Task(TaskId),
+    /// It is not part of a task, so no language server knows it.
+    Writing,
+    Reading,
 }
 
 pub struct FileEditor {
     /// Relative to the task's folder, for the user.
     pub name: String,
-    path: PathBuf,
+    pub path: PathBuf,
+    link: Rc<Link>,
+    what_for: Use,
+    help: Option<Help>,
+    document: Option<Rc<Document>>,
+    /// As the server said them, with its own columns.
+    problems: Rc<RefCell<Vec<Diagnostic>>>,
     state: Entity<EditorState>,
     /// What is on the disk, as far as we know.
     saved: String,
     saving: Option<Task<()>>,
     problem: Option<Problem>,
-    _events: Subscription,
+    _events: [Subscription; 2],
 }
 
 enum Problem {
@@ -69,7 +93,9 @@ impl FileEditor {
     pub fn open(
         folder: &std::path::Path,
         name: String,
-        line: usize,
+        at: Position,
+        what_for: Use,
+        link: Rc<Link>,
         window: &mut Window,
         cx: &mut App,
     ) -> Result<Entity<Self>, String> {
@@ -84,27 +110,51 @@ impl FileEditor {
         let editor = cx.new(|cx| Self {
             name,
             path,
+            link,
+            what_for,
+            help: None,
+            document: None,
+            problems: Rc::default(),
             saved,
             saving: None,
             problem: None,
-            _events: cx.subscribe(&state, |this: &mut Self, _, event, cx| match event {
-                InputEvent::Change => this.save_soon(cx),
-                InputEvent::Blur => this.save(cx),
-                _ => {}
-            }),
+            // The lists that the editor opens are drawn with this view.
+            _events: [
+                cx.observe(&state, |_, _, cx| cx.notify()),
+                cx.subscribe(&state, |this: &mut Self, _, event, cx| match event {
+                    InputEvent::Change => {
+                        if let Some(document) = &this.document {
+                            document.sync(this.state.read(cx).text());
+                        }
+                        this.save_soon(cx);
+                    }
+                    InputEvent::Blur => this.save(cx),
+                    _ => {}
+                }),
+            ],
             state,
         });
         editor.update(cx, |editor, cx| {
-            editor.go_to_line(line, window, cx);
+            editor.go_to(at, window, cx);
+            editor.find_help(false, window, cx);
             // Also when the window closes.
-            cx.on_release(|editor, cx| editor.save_at_end(cx)).detach();
+            cx.on_release(|editor, cx| {
+                editor.save_at_end(cx);
+                if let Some(document) = &editor.document {
+                    document.close();
+                }
+            })
+            .detach();
         });
         Ok(editor)
     }
 
-    pub fn go_to_line(&mut self, line: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let position = Position::new(line.saturating_sub(1) as u32, 0);
-        self.state.update(cx, |state, cx| state.set_cursor_position(position, window, cx));
+    /// The place is as a language server counts it.
+    pub fn go_to(&mut self, at: Position, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.update(cx, |state, cx| {
+            let position = from_server(state.text(), at);
+            state.set_cursor_position(position, window, cx);
+        });
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -113,6 +163,194 @@ impl FileEditor {
 
     pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
         self.state.focus_handle(cx).contains_focused(window, cx)
+    }
+
+    /// Whether this is that file of that task.
+    pub fn is(&self, task: TaskId, path: &str) -> bool {
+        self.what_for == Use::Task(task) && self.name == path
+    }
+
+    pub fn text<'a>(&self, cx: &'a App) -> &'a Rope {
+        self.state.read(cx).text()
+    }
+
+    /// Where the cursor is, as a language server counts it.
+    pub fn place(&self, cx: &App) -> Position {
+        let state = self.state.read(cx);
+        to_server(state.text(), state.cursor())
+    }
+
+    /// What a question to the language server is about, if one runs.
+    pub fn at_cursor(&self, cx: &App) -> Option<(Rc<Document>, Rope, usize)> {
+        let state = self.state.read(cx);
+        Some((self.document.clone()?, state.text().clone(), state.cursor()))
+    }
+
+    // The language server
+
+    fn find_help(&mut self, trusted: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Use::Task(task) = self.what_for else { return };
+        let answer = self.link.quiet(Request::Help { task, path: self.name.clone(), trusted });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Response::Help(help))) = answer.recv().await else { return };
+            let _ = this.update_in(cx, |this, window, cx| this.use_help(help, task, window, cx));
+        })
+        .detach();
+    }
+
+    fn use_help(&mut self, help: Help, task: TaskId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Help::Ready { capabilities, .. } = &help {
+            let text = self.state.read(cx).text().to_string();
+            let (link, path) = (self.link.clone(), self.name.clone());
+            let document = Document::open(link, task, path, text, capabilities.clone());
+            let this = cx.weak_entity();
+            let change = {
+                let this = this.clone();
+                move |edit, _: &mut Window, cx: &mut App| {
+                    let _ = this.update(cx, |this, cx| {
+                        let text = this.state.read(cx).text().clone();
+                        cx.emit(EditorEvent::Change(edit, text));
+                    });
+                }
+            };
+            let show =
+                move |place: &lsp_types::ShowDocumentParams, _: &mut Window, cx: &mut App| {
+                    let Some(path) = uri_file(place.uri.as_str()) else {
+                        // Only what we know how to open: a server could name any address.
+                        return true;
+                    };
+                    let at = place.selection.unwrap_or_default().start;
+                    let _ = this.update(cx, |_, cx| cx.emit(EditorEvent::Go(path, at)));
+                    true
+                };
+            self.state.update(cx, |state, cx| {
+                let lsp = state.lsp_mut();
+                let provider = Rc::new(Provider(document.clone()));
+                if document.can("completionProvider") {
+                    lsp.completion_provider = Some(provider.clone());
+                }
+                if document.can("hoverProvider") {
+                    lsp.hover_provider = Some(provider.clone());
+                }
+                if document.can("definitionProvider") {
+                    lsp.definition_provider = Some(provider);
+                }
+                if document.can("codeActionProvider") {
+                    lsp.code_action_providers = vec![Rc::new(Actions {
+                        document: document.clone(),
+                        problems: self.problems.clone(),
+                        change: Rc::new(change),
+                    })];
+                }
+                lsp.show_document = Some(Rc::new(show));
+                cx.notify();
+            });
+            self.document = Some(document);
+        }
+        let _ = window;
+        self.help = Some(help);
+        cx.notify();
+    }
+
+    pub fn show_problems(&mut self, problems: serde_json::Value, cx: &mut Context<Self>) {
+        let mut problems: Vec<Diagnostic> = serde_json::from_value(problems).unwrap_or_default();
+        problems.sort_by_key(|problem| (problem.range.start.line, problem.range.start.character));
+        self.state.update(cx, |state, cx| {
+            let text = state.text().clone();
+            if let Some(shown) = state.diagnostics_mut() {
+                shown.reset(&text);
+                shown.extend(problems.iter().cloned().map(|mut problem| {
+                    problem.range.start = from_server(&text, problem.range.start);
+                    problem.range.end = from_server(&text, problem.range.end);
+                    if problem.range.end == problem.range.start {
+                        // Something is missing here. It still has to be seen.
+                        problem.range.end.character += 1;
+                    }
+                    problem
+                }));
+            }
+            cx.notify();
+        });
+        *self.problems.borrow_mut() = problems;
+        cx.notify();
+    }
+
+    /// Where something is wrong, and what.
+    pub fn problems(&self) -> Vec<(Position, String)> {
+        let problem = |p: &Diagnostic| (p.range.start, p.message.clone());
+        self.problems.borrow().iter().map(problem).collect()
+    }
+
+    /// After the last one comes the first.
+    pub fn next_problem(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let here = self.place(cx);
+        let places: Vec<_> = self.problems().into_iter().map(|(at, _)| at).collect();
+        if let Some(next) = places.iter().find(|at| **at > here).or(places.first()) {
+            self.go_to(*next, window, cx);
+        }
+    }
+
+    pub fn edit(&mut self, edits: &[TextEdit], window: &mut Window, cx: &mut Context<Self>) {
+        self.state.update(cx, |state, cx| {
+            let old = state.value().to_string();
+            let new = apply(&old, edits);
+            if new != old {
+                let position = state.cursor_position();
+                state.replace_all(new, window, cx);
+                state.set_cursor_position(position, window, cx);
+            }
+        });
+    }
+
+    pub fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        match command {
+            Command::Trust => self.find_help(true, window, cx),
+            Command::Complete => {
+                self.state.update(cx, |state, cx| state.show_completions(window, cx));
+            }
+            Command::Explain => self.state.update(cx, |state, cx| state.show_hover(window, cx)),
+            _ => {}
+        }
+    }
+
+    /// Which server knows the file, and how many problems it sees.
+    fn status(&self, cx: &App) -> Option<AnyElement> {
+        let theme = cx.theme();
+        let text = |text: String, color: Hsla| {
+            div().flex_none().text_xs().text_color(color).child(text).into_any_element()
+        };
+        match self.help.as_ref()? {
+            Help::Unknown => None,
+            Help::Missing(programs) => {
+                let first = programs.first()?;
+                Some(text(format!("{first} is not installed"), theme.muted_foreground))
+            }
+            Help::NeedsTrust(server) => Some(
+                // The code of others can make a server run something.
+                Button::new("trust")
+                    .label(format!("Let {server} run on this code"))
+                    .xsmall()
+                    .outline()
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(Run(Command::Trust)), cx);
+                    })
+                    .into_any_element(),
+            ),
+            Help::Ready { server, .. } => {
+                let problems = self.problems.borrow();
+                let error = |problem: &&Diagnostic| {
+                    problem.severity.is_none_or(|severity| severity == DiagnosticSeverity::ERROR)
+                };
+                let errors = problems.iter().filter(error).count();
+                Some(match (errors, problems.len()) {
+                    (0, 0) => text(server.clone(), theme.muted_foreground),
+                    (0, 1) => text("1 warning".into(), theme.warning),
+                    (0, some) => text(format!("{some} warnings"), theme.warning),
+                    (1, _) => text("1 error".into(), theme.danger),
+                    (some, _) => text(format!("{some} errors"), theme.danger),
+                })
+            }
+        }
     }
 
     fn save_soon(&mut self, cx: &mut Context<Self>) {
@@ -150,6 +388,9 @@ impl FileEditor {
             Ok(()) => {
                 self.saved = text;
                 self.problem = None;
+                if let Some(document) = &self.document {
+                    document.saved();
+                }
                 cx.emit(EditorEvent::Saved);
             }
             Err(error) => self.problem = Some(Problem::Failed(error.to_string().into())),
@@ -159,6 +400,9 @@ impl FileEditor {
 
     /// Shows what the file is now, unless the user has changed it as well.
     pub fn look_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(document) = &self.document {
+            document.look_again();
+        }
         let Ok(now) = read(&self.path) else { return };
         if now == self.saved {
             return;
@@ -177,6 +421,9 @@ impl FileEditor {
             state.set_value(text.clone(), window, cx);
             state.set_cursor_position(position, window, cx);
         });
+        if let Some(document) = &self.document {
+            document.sync(self.state.read(cx).text());
+        }
         self.saved = text;
         self.saving = None;
         self.problem = None;
@@ -232,13 +479,16 @@ impl Render for FileEditor {
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .text_sm()
-                    .child(div().min_w_0().truncate().child(self.name.clone()))
+                    .gap_3()
+                    .child(div().flex_1().min_w_0().truncate().child(self.name.clone()))
+                    .children(self.status(cx))
                     .child(close),
             )
             .children(self.problem(cx))
             .child(
                 div().flex_1().min_h_0().child(
                     Editor::new(&self.state)
+                        .readonly(self.what_for == Use::Reading)
                         .h(relative(1.))
                         .bordered(false)
                         .font_family(family)
