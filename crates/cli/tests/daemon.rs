@@ -216,7 +216,9 @@ impl Daemon {
         };
         assert!(killed.unwrap().status.success());
         self.until("the daemon to be gone", || {
-            (self.run(&["daemon", "status"]) == "not running").then_some(())
+            // It can still take a connection while it dies, which then breaks.
+            let output = self.try_run(&["daemon", "status"]);
+            (text(&output.stdout) == "not running").then_some(())
         });
     }
 
