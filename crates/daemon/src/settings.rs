@@ -5,6 +5,8 @@ use std::{collections::BTreeMap, path::Path};
 use mustercode_protocol::ForgeKind;
 use serde::Deserialize;
 
+use crate::language::Chosen;
+
 /// The window keeps its settings in the same file, so unknown ones are fine.
 #[derive(Debug, Deserialize)]
 #[serde(default)]
@@ -17,6 +19,8 @@ pub struct Settings {
     /// Which servers with a name of their own are GitHub or GitLab.
     #[serde(deserialize_with = "forges")]
     pub forges: BTreeMap<String, ForgeKind>,
+    /// Which language server to run, by the ending of the file.
+    pub languages: Chosen,
     /// Seconds between two looks at a pipeline that is running.
     pub pipeline_interval: u64,
 }
@@ -39,6 +43,7 @@ impl Default for Settings {
             notifications: true,
             notify_command: vec![],
             forges: BTreeMap::new(),
+            languages: Chosen::new(),
             pipeline_interval: 30,
         }
     }

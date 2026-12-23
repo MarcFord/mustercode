@@ -7,6 +7,7 @@ mod client;
 mod content;
 mod files;
 mod forge;
+mod language;
 mod review;
 mod system;
 mod transport;
@@ -17,6 +18,7 @@ pub use client::*;
 pub use content::*;
 pub use files::*;
 pub use forge::*;
+pub use language::*;
 pub use review::*;
 use serde::{Deserialize, Serialize};
 pub use system::*;
@@ -273,6 +275,41 @@ pub enum Request {
         project: PathBuf,
         files: Vec<String>,
     },
+    /// Starts the language server for a file of the task if needed, and tells
+    /// what it can do.
+    Help {
+        task: TaskId,
+        path: String,
+        /// The user lets a server run in the code of someone else.
+        trusted: bool,
+    },
+    /// Gives a language server the text of a file, saved or not. Its problems
+    /// come as events, now and after each change.
+    OpenDocument {
+        task: TaskId,
+        path: String,
+        text: String,
+    },
+    ChangeDocument {
+        task: TaskId,
+        path: String,
+        edits: Vec<DocumentEdit>,
+    },
+    SavedDocument {
+        task: TaskId,
+        path: String,
+    },
+    CloseDocument {
+        task: TaskId,
+        path: String,
+    },
+    /// Asks a language server about an open file, in its own protocol.
+    AskLanguage {
+        task: TaskId,
+        path: String,
+        method: String,
+        params: serde_json::Value,
+    },
     /// What the user is looking at, in a window that has the focus.
     Look {
         session: Option<SessionId>,
@@ -342,6 +379,8 @@ impl Request {
                 | Self::PublishWiki { .. }
                 | Self::Ignored { .. }
                 | Self::SetCopies { .. }
+                | Self::Help { .. }
+                | Self::AskLanguage { .. }
         )
     }
 
@@ -395,13 +434,25 @@ pub enum Response {
     Checks(Checks),
     Wiki(Wiki),
     Content(Content),
+    Help(Help),
+    /// What a language server has answered.
+    Answer(serde_json::Value),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Event {
     Overview(Overview),
-    Content { session: SessionId, content: Content },
+    Content {
+        session: SessionId,
+        content: Content,
+    },
+    /// Everything that a language server finds wrong in an open file.
+    Problems {
+        task: TaskId,
+        path: String,
+        problems: serde_json::Value,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

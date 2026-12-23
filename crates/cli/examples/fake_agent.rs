@@ -2,11 +2,12 @@
 //!
 //! Named `claude` it behaves like Claude Code in a terminal, hooks included.
 //! With the argument `acp` it speaks the Agent Client Protocol.
+//! With the argument `lsp` it is a language server.
 //! Named `gh` or `glab` it answers with the files that a test put next to it.
 
 use std::{
     fs::OpenOptions,
-    io::{Read as _, Write as _, stdin},
+    io::{BufRead as _, Read as _, Write as _, stdin},
     process::{Command, Stdio},
 };
 
@@ -16,8 +17,62 @@ fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.first().map(String::as_str) {
         Some("acp") => acp(),
+        Some("lsp") => language_server(),
         Some("api") => forge(&arguments),
         _ => claude(&arguments),
+    }
+}
+
+/// Finds a problem in each line that says "wrong". A document is only replaced
+/// as a whole.
+fn language_server() {
+    let mut input = stdin().lock();
+    let send = |message: Value| {
+        let text = message.to_string();
+        print!("Content-Length: {}\r\n\r\n{text}", text.len());
+        std::io::stdout().flush().unwrap();
+    };
+    loop {
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            if input.read_line(&mut line).unwrap() == 0 {
+                return;
+            }
+            match line.trim_end().split_once(": ") {
+                Some((_, value)) => length = value.parse().unwrap(),
+                None => break,
+            }
+        }
+        let mut body = vec![0; length];
+        input.read_exact(&mut body).unwrap();
+        let message: Value = serde_json::from_slice(&body).unwrap();
+        let params = &message["params"];
+        let reply = |result: Value| {
+            send(json!({ "jsonrpc": "2.0", "id": message["id"], "result": result }));
+        };
+        let check = |text: &Value| {
+            let lines = text.as_str().unwrap().lines().enumerate();
+            let wrong = lines.filter(|(_, line)| line.contains("wrong"));
+            let at = |line, character| json!({ "line": line, "character": character });
+            let problems: Vec<_> = wrong
+                .map(|(line, _)| {
+                    json!({ "message": "This is wrong",
+                        "range": { "start": at(line, 0), "end": at(line, 5) } })
+                })
+                .collect();
+            send(json!({ "jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+                "params": { "uri": params["textDocument"]["uri"], "diagnostics": problems } }));
+        };
+        match message["method"].as_str().unwrap() {
+            "initialize" => reply(json!({ "capabilities": { "hoverProvider": true } })),
+            "textDocument/didOpen" => check(&params["textDocument"]["text"]),
+            "textDocument/didChange" => check(&params["contentChanges"][0]["text"]),
+            "textDocument/hover" => reply(json!({ "contents": "what it means" })),
+            "shutdown" => reply(Value::Null),
+            "exit" => return,
+            _ => {}
+        }
     }
 }
 

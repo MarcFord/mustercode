@@ -4,15 +4,19 @@ use std::{
     collections::{BTreeMap, VecDeque},
     fs::{File, OpenOptions},
     io::{BufReader, BufWriter, Write as _},
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
 use anyhow::{Context as _, Result, bail};
 use mustercode_protocol::{
     Call, Event, Listener, PROTOCOL, Paths, Request, Response, ServerMessage, SessionId, Stream,
-    receive, send,
+    TaskId, receive, send,
 };
+use serde_json::Value;
 
 use crate::{
     core::{Daemon, Position},
@@ -83,6 +87,8 @@ pub struct Clients(Mutex<Vec<Arc<Client>>>);
 struct Client {
     pending: Mutex<Pending>,
     wake: Condvar,
+    /// Tells apart who has a file open.
+    number: u64,
 }
 
 #[derive(Default)]
@@ -94,6 +100,8 @@ struct Pending {
     /// The session that the user has in front of them.
     looking: Option<SessionId>,
     attached: BTreeMap<SessionId, Attachment>,
+    /// Only the newest ones of each file.
+    problems: BTreeMap<(TaskId, String), Value>,
 }
 
 #[derive(Default)]
@@ -108,6 +116,7 @@ struct Work {
     replies: VecDeque<ServerMessage>,
     overview: bool,
     content: Vec<(SessionId, u64, Position)>,
+    problems: BTreeMap<(TaskId, String), Value>,
 }
 
 impl Clients {
@@ -156,6 +165,7 @@ impl Client {
             !pending.closed
                 && pending.replies.is_empty()
                 && !pending.overview_changed
+                && pending.problems.is_empty()
                 && !pending.attached.values().any(|attachment| attachment.changed)
         };
         let mut pending = self.wake.wait_while(lock(&self.pending), idle).ok()?;
@@ -171,6 +181,7 @@ impl Client {
             content: content.collect(),
             overview: std::mem::take(&mut pending.overview_changed),
             replies: std::mem::take(&mut pending.replies),
+            problems: std::mem::take(&mut pending.problems),
         })
     }
 }
@@ -179,7 +190,9 @@ fn serve(daemon: &Arc<Daemon>, stream: Stream) {
     let Ok(output) = stream.try_clone() else {
         return;
     };
-    let client = Arc::new(Client::default());
+    static NUMBER: AtomicU64 = AtomicU64::new(0);
+    let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+    let client = Arc::new(Client { number, ..Client::default() });
     lock(&daemon.clients.0).push(client.clone());
     let writer = std::thread::spawn({
         let (daemon, client) = (daemon.clone(), client.clone());
@@ -195,6 +208,7 @@ fn serve(daemon: &Arc<Daemon>, stream: Stream) {
         crate::log(format_args!("disconnected a client that sent an invalid message"));
     }
     client.update(|pending| pending.closed = true);
+    daemon.languages.leave(client.number);
     let _ = stream.shutdown(std::net::Shutdown::Both);
     let _ = writer.join();
     lock(&daemon.clients.0).retain(|other| !Arc::ptr_eq(other, &client));
@@ -208,6 +222,10 @@ fn write(daemon: &Daemon, client: &Client, stream: &Stream) -> Result<()> {
         }
         if work.overview {
             send(&mut output, &ServerMessage::Event(Event::Overview(daemon.overview())))?;
+        }
+        for ((task, path), problems) in work.problems {
+            let event = Event::Problems { task, path, problems };
+            send(&mut output, &ServerMessage::Event(event))?;
         }
         let limit = !work.content.is_empty();
         for (session, call, position) in work.content {
@@ -278,7 +296,7 @@ fn read(daemon: &Arc<Daemon>, client: &Arc<Client>, stream: &Stream) -> Result<(
 /// `caller` is the session that the client runs in.
 fn handle(
     daemon: &Arc<Daemon>,
-    client: &Client,
+    client: &Arc<Client>,
     caller: Option<SessionId>,
     id: u64,
     request: Request,
@@ -387,6 +405,33 @@ fn handle(
         Request::CloseProject { path } => daemon.close_project(&path)?,
         Request::Ignored { project } => return Ok(Response::Files(daemon.ignored(&project)?)),
         Request::SetCopies { project, files } => daemon.set_copies(&project, files)?,
+        Request::Help { task, path, trusted } => {
+            return Ok(Response::Help(daemon.help(task, &path, trusted)?));
+        }
+        Request::OpenDocument { task, path, text } => {
+            let (client, name) = (Arc::downgrade(client), path.clone());
+            let number = client.upgrade().map_or(0, |client| client.number);
+            let tell = Arc::new(move |problems| {
+                if let Some(client) = client.upgrade() {
+                    let key = (task, name.clone());
+                    client.update(|pending| drop(pending.problems.insert(key, problems)));
+                }
+            });
+            daemon.open_document(task, &path, number, &text, tell)?;
+        }
+        Request::ChangeDocument { task, path, edits } => {
+            daemon.change_document(task, &path, client.number, &edits)?;
+        }
+        Request::SavedDocument { task, path } => {
+            daemon.saved_document(task, &path, client.number)?;
+        }
+        Request::CloseDocument { task, path } => {
+            daemon.close_document(task, &path, client.number)?;
+        }
+        Request::AskLanguage { task, path, method, params } => {
+            let answer = daemon.ask_language(task, &path, &method, params)?;
+            return Ok(Response::Answer(answer));
+        }
         Request::Look { session } => {
             client.update(|pending| pending.looking = session);
             if let Some(session) = session {

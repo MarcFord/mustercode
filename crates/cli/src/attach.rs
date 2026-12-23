@@ -99,7 +99,7 @@ pub fn attach(mut client: Client, session: SessionId) -> Result<&'static str> {
                 draw(&frame, shown != Some(size))?;
                 shown = Some(size);
             }
-            Ok(Event::Content { .. }) => {}
+            Ok(Event::Content { .. } | Event::Problems { .. }) => {}
             Ok(Event::Overview(Overview { sessions, .. })) => {
                 match sessions.iter().find(|info| info.id == session) {
                     None => break Ok("closed"),

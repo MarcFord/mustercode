@@ -9,9 +9,9 @@ use std::{
 };
 
 use mustercode_protocol::{
-    About, Against, Call, Changes, CheckState, Comment, Content, DIR_VARIABLE, Leftover, Overview,
-    PROTOCOL, Request, Response, Review, SESSION_VARIABLE, ServerMessage, SessionInfo, Standing,
-    State, connect, receive, send,
+    About, Against, Call, Changes, CheckState, Comment, Content, DIR_VARIABLE, DocumentEdit, Event,
+    Help, Leftover, Overview, PROTOCOL, Request, Response, Review, SESSION_VARIABLE, ServerMessage,
+    SessionInfo, Standing, State, connect, receive, send,
 };
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -639,6 +639,79 @@ fn an_agent_works_in_its_own_worktree_until_its_work_has_landed() {
     assert!(!tree.path.exists());
     assert_eq!(daemon.git(&project, &["branch", "--format=%(refname:short)"]), "main");
     assert!(daemon.overview().tasks.iter().all(|other| other.id != task.id));
+}
+
+#[test]
+fn a_language_server_knows_what_the_window_has_open() {
+    let daemon = Daemon::new();
+    let project = daemon.repository();
+    let server = daemon.fake("words");
+    let settings = std::fs::read_to_string(daemon.path().join("config.toml")).unwrap();
+    let settings = format!("{settings}\n[languages]\ntxt = ['{server}', 'lsp']\n");
+    std::fs::write(daemon.path().join("config.toml"), settings).unwrap();
+    daemon.run(&["new", "--cwd", project.to_str().unwrap(), "--", shell()]);
+    let path = || String::from("a.txt");
+    let help = |path: &str| Request::Help { task: 1, path: path.into(), trusted: false };
+    let mut client = daemon.client();
+    assert_eq!(daemon.ask(&mut client, help("a.unknown")), Response::Help(Help::Unknown));
+    let Response::Help(Help::Ready { capabilities, .. }) = daemon.ask(&mut client, help("a.txt"))
+    else {
+        panic!("no language server");
+    };
+    assert_eq!(capabilities["hoverProvider"], true);
+
+    let mut answers = std::io::BufReader::new(client.try_clone().unwrap());
+    // The problems come by themselves, for what is typed and not yet saved.
+    let mut problems = |request| {
+        send(&mut client, &Call { id: 9, request }).unwrap();
+        loop {
+            match receive::<ServerMessage>(&mut answers).unwrap().unwrap() {
+                ServerMessage::Event(Event::Problems { problems, .. }) => return problems,
+                ServerMessage::Reply { result, .. } => assert_eq!(result, Ok(Response::Done)),
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    let open = Request::OpenDocument { task: 1, path: path(), text: "fine\nwrong\n".into() };
+    let found = problems(open);
+    assert_eq!(found[0]["range"]["start"]["line"], 1);
+    let edits = vec![DocumentEdit { range: None, text: "fine\n".into() }];
+    assert_eq!(
+        problems(Request::ChangeDocument { task: 1, path: path(), edits }),
+        serde_json::json!([])
+    );
+
+    let ask = |method: &str| Request::AskLanguage {
+        task: 1,
+        path: path(),
+        method: method.into(),
+        params: serde_json::json!({}),
+    };
+    let answer = daemon.ask(&mut client, ask("textDocument/hover"));
+    assert_eq!(answer, Response::Answer(serde_json::json!({ "contents": "what it means" })));
+    // A question may not become a command, or reach another file.
+    for request in [
+        ask("workspace/executeCommand"),
+        help("../a.txt"),
+        Request::OpenDocument { task: 1, path: "/etc/hosts".into(), text: String::new() },
+    ] {
+        send(&mut client, &Call { id: 1, request }).unwrap();
+        let answer = receive::<ServerMessage>(&mut answers).unwrap().unwrap();
+        assert!(matches!(answer, ServerMessage::Reply { result: Err(_), .. }), "{answer:?}");
+    }
+    // What a window had open is free once it is gone.
+    drop((client, answers));
+    let mut other = daemon.client();
+    let mut answers = std::io::BufReader::new(other.try_clone().unwrap());
+    daemon.until("the file to be free", || {
+        let request = Request::OpenDocument { task: 1, path: path(), text: String::new() };
+        send(&mut other, &Call { id: 1, request }).unwrap();
+        loop {
+            if let ServerMessage::Reply { result, .. } = receive(&mut answers).unwrap().unwrap() {
+                return result.ok();
+            }
+        }
+    });
 }
 
 #[test]

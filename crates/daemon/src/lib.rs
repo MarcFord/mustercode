@@ -10,6 +10,7 @@ pub mod environment;
 mod forge;
 mod git;
 mod history;
+mod language;
 mod merges;
 mod notify;
 pub mod platform;

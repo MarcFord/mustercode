@@ -15,10 +15,11 @@ use std::{
 
 use anyhow::{Context as _, Result, bail};
 use mustercode_protocol::{
-    Agent, Ask, Content, DIR_VARIABLE, Frame, Kind, Leftover, Overview, PastPrompt, Paths, Project,
-    Report, Review, SESSION_VARIABLE, SessionId, SessionInfo, SessionSpec, State, TaskId, TaskInfo,
-    TerminalSize, TopicId, Worktree,
+    Agent, Ask, Content, DIR_VARIABLE, DocumentEdit, Frame, Help, Kind, Leftover, Overview,
+    PastPrompt, Paths, Project, Report, Review, SESSION_VARIABLE, SessionId, SessionInfo,
+    SessionSpec, State, TaskId, TaskInfo, TerminalSize, TopicId, Worktree, file_uri, uri_file,
 };
+use serde_json::Value;
 
 use crate::{
     acp::{Acp, AcpEvent},
@@ -26,6 +27,7 @@ use crate::{
     detect::{Detector, Reading},
     environment::{Environment, UserEnvironment},
     git::{Git, slug},
+    language::{Languages, Tell},
     lock,
     merges::{Beginning, Watched},
     notify::{self, Notification},
@@ -62,6 +64,7 @@ pub struct Daemon {
     prompts: Mutex<()>,
     look: Signal,
     pub watched: Watched,
+    pub languages: Arc<Languages>,
     /// Held while a copy of a wiki changes.
     pub wikis: Mutex<()>,
     stopping: AtomicBool,
@@ -277,6 +280,7 @@ impl Daemon {
             prompts: Mutex::default(),
             look: Signal::default(),
             watched: Watched::default(),
+            languages: Arc::default(),
             wikis: Mutex::default(),
             stopping: AtomicBool::new(false),
         }))
@@ -1005,6 +1009,9 @@ impl Daemon {
             return Ok(());
         }
         end(&programs);
+        if let Some(worktree) = &task.worktree {
+            self.languages.end_in(&real(&worktree.path));
+        }
         if leftover != Leftover::Keep {
             // An agent can have worked until it ended.
             refuse()?;
@@ -1014,6 +1021,70 @@ impl Daemon {
         self.save();
         self.publish();
         Ok(())
+    }
+
+    /// The task's folder, and a file in it.
+    fn file_of(&self, task: TaskId, path: &str) -> Result<(PathBuf, PathBuf)> {
+        let inside = |part| matches!(part, Component::Normal(_));
+        if path.is_empty() || !Path::new(path).components().all(inside) {
+            bail!("{path:?} is not a file of the task");
+        }
+        let task = self.task(task)?;
+        let folder = real(task.worktree.as_ref().map_or(&task.project, |tree| &tree.path));
+        let file = folder.join(path);
+        Ok((folder, file))
+    }
+
+    pub fn help(&self, id: TaskId, path: &str, trusted: bool) -> Result<Help> {
+        let (folder, file) = self.file_of(id, path)?;
+        // Whoever cannot push to the project has written the code.
+        let ours = self.task(id)?.merge.is_none_or(|merge| merge.branch.is_some());
+        let (chosen, environment) = (&self.settings.languages, self.environment());
+        self.languages.help(&folder, &file, ours || trusted, chosen, environment)
+    }
+
+    pub fn open_document(
+        &self,
+        task: TaskId,
+        path: &str,
+        client: u64,
+        text: &str,
+        tell: Tell,
+    ) -> Result<()> {
+        let (folder, file) = self.file_of(task, path)?;
+        self.languages.open(&folder, &file, client, text, tell)
+    }
+
+    pub fn change_document(
+        &self,
+        task: TaskId,
+        path: &str,
+        client: u64,
+        edits: &[DocumentEdit],
+    ) -> Result<()> {
+        let (folder, file) = self.file_of(task, path)?;
+        self.languages.change(&folder, &file, client, edits)
+    }
+
+    pub fn saved_document(&self, task: TaskId, path: &str, client: u64) -> Result<()> {
+        let (folder, file) = self.file_of(task, path)?;
+        self.languages.saved(&folder, &file, client)
+    }
+
+    pub fn close_document(&self, task: TaskId, path: &str, client: u64) -> Result<()> {
+        let (folder, file) = self.file_of(task, path)?;
+        self.languages.close(&folder, &file, client)
+    }
+
+    pub fn ask_language(
+        &self,
+        task: TaskId,
+        path: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        let (folder, file) = self.file_of(task, path)?;
+        self.languages.ask(&folder, &file, method, params)
     }
 
     pub fn open_project(&self, path: &Path) -> Result<()> {
@@ -1085,6 +1156,7 @@ impl Daemon {
             return;
         }
         self.save();
+        self.languages.end_all();
         let programs: Vec<Program> = {
             let sessions = lock(&self.sessions);
             let live = sessions.all.values().filter(|session| session.ended.is_none());
@@ -1161,6 +1233,13 @@ impl Sessions {
         }
         Some(session)
     }
+}
+
+/// The path that language servers use for a folder: without links, and written
+/// as it comes back from an address.
+fn real(folder: &Path) -> PathBuf {
+    let path = folder.canonicalize().unwrap_or_else(|_| folder.to_owned());
+    uri_file(&file_uri(&path)).unwrap_or(path)
 }
 
 /// The same directory in the task's worktree, if it has one.
