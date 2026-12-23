@@ -1,8 +1,8 @@
 # Mustercode: design
 
 Status: base, licence and name approved 2026-12-21. Stage 0 passed the same day;
-see `spikes/stage0/README.md` for results and lessons. Stage 1 is done; its
-tests pass on Linux, macOS and Windows. See `docs/platforms.md` for what is left.
+see `spikes/stage0/README.md` for results and lessons. Stages 1 to 3 are
+done; their tests pass on Linux, macOS and Windows. Stage 4 is being built. See `docs/platforms.md` for what is left.
 
 Items marked **Proposed** are not yet approved by the project owner. Everything
 else comes from the owner's answers or was checked in source on the date above.
@@ -235,6 +235,26 @@ How it is built so far:
 
 Not built yet: the choice of per-turn or live review, and rejecting a part of a
 binary file, a rename or a change of file mode.
+
+## How GitHub and GitLab work
+
+- The daemon runs the user's own `gh` and `glab`, as it runs git. Signing in,
+  tokens, proxies and servers of one's own are theirs, and we need no HTTP code.
+- A page loads when it is opened, after a change, and when the user comes back.
+  Only the running pipeline of a task is asked about again and again, every 30
+  seconds, for at most 4 hours. Otherwise nothing is asked.
+- Approving and merging name the commit that the user has seen, so that newer
+  commits are refused. Both ask first. Pushing never forces.
+- Text from there is untrusted. It is quoted in a draft for the agent, never sent
+  by itself. Hidden HTML comments are removed and images become links.
+- What a page can do without, such as approvals, gets 6 seconds. GitLab's program
+  repeats failed requests for much longer.
+- Both keep a wiki as a git repository. We clone it when it is first opened, and
+  the user edits files. Publishing is a commit, a rebase and a push.
+
+Not built yet: a fork whose original is another remote, merging by itself when
+the pipeline passes, cancelling jobs, changing labels and assignees, deleting
+the server's branch after a merge, and failed pipelines in the inbox.
 
 ## Scope for the first public release (Proposed)
 

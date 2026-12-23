@@ -6,7 +6,7 @@ Bring any AI agent that runs in a terminal or speaks the
 tasks are the main screen, and they keep running when you close the window.
 
 **This is early work.** The background daemon, its command line tool and a
-window with review, git and a simple editor exist. See [docs/design.md](docs/design.md) for the plan.
+window with review, git, a simple editor, and GitHub and GitLab exist. See [docs/design.md](docs/design.md) for the plan.
 
 ## Try it
 
@@ -61,6 +61,50 @@ mustercode land 1                   # move the base branch to the task's branch
 mustercode finish 1                 # close it, unless work would be lost
 ```
 
+## GitHub and GitLab
+
+Mustercode uses the [`gh`](https://cli.github.com) and
+[`glab`](https://gitlab.com/gitlab-org/cli) programs that you are signed in to.
+It never sees a token, and a server of your own works too. It finds the project
+by the remote `origin`.
+
+| Key | |
+| --- | --- |
+| Ctrl+Shift+I (Cmd+Shift+I) | Issues |
+| Ctrl+Shift+U (Cmd+Shift+U) | Merge or pull requests |
+| Ctrl+Shift+B (Cmd+Shift+B) | This task's merge request, or a new one for it |
+
+A task can start from an issue, or from a merge request to review it here. On
+such a page:
+
+| Key | |
+| --- | --- |
+| `s` | Start a task about it |
+| `c` `t` `v` | Comment, answer in a thread, resolve a thread |
+| `l` `j` | Show a job's log, run a job again |
+| `f` `g` | Give a failed job, or the open threads, to the task's agent |
+| `a` `d` `m` `x` | Approve, end the draft, merge, close or open again |
+| `o` `r` | Open in the browser, load again |
+
+What people wrote there becomes a draft of a prompt. You read it before you send
+it to an agent. The sidebar follows the pipeline of a task's merge request, and
+you get a notification when it ends. The list of all commands also has new
+issues, pushing and pulling, the project's pipeline, review comments for a merge
+request, and the wiki, whose pages you edit as files and then publish.
+
+```sh
+mustercode issues
+mustercode new --issue 12 claude    # a task about an issue
+mustercode new --mr 34 claude       # a merge request's commits, in a task
+mustercode propose 1                # push, and open a merge request
+mustercode push 1
+mustercode mr 34                    # with its pipeline and comments
+mustercode pipeline
+mustercode wiki
+```
+
+## States
+
 States are `working`, `needs-you`, `done`, `idle`, `exited`, and `unknown` when
 we cannot tell. `mustercode --help` shows every command.
 
@@ -81,6 +125,10 @@ font = "JetBrains Mono"   # for terminals
 font_size = 13
 notifications = true
 notify_command = ["my-notifier"]   # gets a title and a text as arguments
+pipeline_interval = 30    # seconds, while a pipeline of a task is running
+
+[forges]                  # only for servers whose name does not say it
+"code.example.com" = "gitlab"
 ```
 
 With `system`, the window follows the active Omarchy theme where there is one,
