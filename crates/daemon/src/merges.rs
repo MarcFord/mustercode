@@ -84,6 +84,7 @@ impl Daemon {
     }
 
     fn tasks_with_merge(&self, project: &Path, number: u64) -> Vec<TaskId> {
+        let project = crate::core::real(project);
         let is = |task: &TaskInfo| {
             task.project == project && task.merge.as_ref().is_some_and(|m| m.number == number)
         };

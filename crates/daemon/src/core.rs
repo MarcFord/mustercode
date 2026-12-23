@@ -1206,6 +1206,7 @@ impl Daemon {
     }
 
     pub fn close_project(&self, path: &Path) -> Result<()> {
+        let path = real(path);
         {
             let mut sessions = lock(&self.sessions);
             if sessions.tasks.values().any(|task| task.project == path) {

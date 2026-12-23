@@ -6,7 +6,7 @@ mod keys;
 
 use std::{
     io::{IsTerminal as _, Read as _},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Context as _, Result, bail};
@@ -319,7 +319,7 @@ fn main() -> Result<()> {
             let here = std::env::current_dir()?;
             let projects = overview(&mut client)?.projects.into_iter().map(|project| project.path);
             let project = projects
-                .filter(|path| here.starts_with(path))
+                .filter(|path| is_in(&here, path))
                 .max_by_key(|path| path.components().count());
             let project = if all { None } else { Some(project.unwrap_or(here)) };
             let Response::Prompts(prompts) =
@@ -423,7 +423,7 @@ fn main() -> Result<()> {
                 bail!("unexpected answer");
             };
             // The innermost one, if one is in another.
-            let holds = |other: &&Project| project.starts_with(&other.path);
+            let holds = |other: &&Project| is_in(&project, &other.path);
             let all = overview.projects.iter().filter(holds);
             let found = all.max_by_key(|other| other.path.as_os_str().len());
             found
@@ -665,4 +665,10 @@ fn print_transcript(transcript: &Transcript) {
 /// An agent's text must not be able to control the user's terminal.
 fn safe(text: &str) -> String {
     text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
+}
+
+/// Links and the short names of Windows give a folder more than one name.
+fn is_in(folder: &Path, project: &Path) -> bool {
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    real(folder).starts_with(real(project))
 }
