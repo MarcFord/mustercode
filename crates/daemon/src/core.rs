@@ -247,11 +247,14 @@ impl Session {
 impl Daemon {
     pub fn new(paths: Paths) -> Result<Arc<Self>> {
         let exe = std::env::current_exe()?;
-        let saved = store::load(&paths.sessions()).unwrap_or_else(|error| {
-            crate::log(format_args!("starting without the saved sessions: {error:#}"));
-            let _ = std::fs::rename(paths.sessions(), paths.sessions().with_extension("damaged"));
-            Saved::default()
-        });
+        let saved = store::load(&paths.sessions())
+            .unwrap_or_else(|error| {
+                crate::log(format_args!("starting without the saved sessions: {error:#}"));
+                let _ =
+                    std::fs::rename(paths.sessions(), paths.sessions().with_extension("damaged"));
+                Saved::default()
+            })
+            .without_links();
         let mut sessions = Sessions {
             last_id: saved.last_id,
             projects: saved.projects,
@@ -400,6 +403,7 @@ impl Daemon {
         if !spec.cwd.is_absolute() || !spec.cwd.is_dir() {
             bail!("{} is not a directory", spec.cwd.display());
         }
+        spec.cwd = real(&spec.cwd);
         check_size(size)?;
         if topic.is_some() && spec.task.is_some() {
             bail!("only a new task can be about something");
@@ -1155,19 +1159,19 @@ impl Daemon {
         if !path.is_absolute() || !path.is_dir() {
             bail!("{} is not a directory", path.display());
         }
-        lock(&self.sessions).open_project(project_of(path));
+        lock(&self.sessions).open_project(project_of(&real(path)));
         self.save();
         self.publish();
         Ok(())
     }
 
     pub fn ignored(&self, project: &Path) -> Result<Vec<String>> {
-        Git { dir: &project_of(project), environment: self.environment() }.ignored()
+        Git { dir: &project_of(&real(project)), environment: self.environment() }.ignored()
     }
 
     /// Sets which ignored files the project's new tasks get a copy of.
     pub fn set_copies(&self, project: &Path, files: Vec<String>) -> Result<()> {
-        let path = project_of(project);
+        let path = project_of(&real(project));
         let git = Git { dir: &path, environment: self.environment() };
         let ignored = git.only_ignored(&files)?;
         for file in &files {
@@ -1301,9 +1305,36 @@ impl Sessions {
     }
 }
 
-/// The path that language servers use for a folder: without links, and written
-/// as it comes back from an address.
-fn real(folder: &Path) -> PathBuf {
+impl Saved {
+    /// Older versions kept folders as they were given.
+    fn without_links(mut self) -> Self {
+        let mut projects: Vec<Project> = Vec::new();
+        for mut project in std::mem::take(&mut self.projects) {
+            project.path = real(&project.path);
+            match projects.iter_mut().find(|other| other.path == project.path) {
+                // Whichever has a choice of files.
+                Some(same) if same.copies.is_empty() => *same = project,
+                Some(_) => {}
+                None => projects.push(project),
+            }
+        }
+        self.projects = projects;
+        for task in &mut self.tasks {
+            task.project = real(&task.project);
+            if let Some(worktree) = &mut task.worktree {
+                worktree.path = real(&worktree.path);
+            }
+        }
+        for session in &mut self.sessions {
+            session.spec.cwd = real(&session.spec.cwd);
+        }
+        self
+    }
+}
+
+/// A folder without links, so that it has one name however it was reached. It is
+/// written as it comes back from a language server's address.
+pub fn real(folder: &Path) -> PathBuf {
     let path = folder.canonicalize().unwrap_or_else(|_| folder.to_owned());
     uri_file(&file_uri(&path)).unwrap_or(path)
 }
