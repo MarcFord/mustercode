@@ -607,13 +607,13 @@ fn an_agent_works_in_its_own_worktree_until_its_work_has_landed() {
     let task = daemon.overview().tasks.remove(0);
     let tree = task.worktree.clone().unwrap();
     assert_eq!((tree.branch.as_str(), tree.base.as_str()), ("mustercode/fix-it", "main"));
-    assert_eq!(task.project, project);
+    assert_eq!(task.project.canonicalize().unwrap(), project.canonicalize().unwrap());
     assert_eq!(daemon.info(&id).cwd, tree.path);
     // What is added to the task works there too, and shells do not get their own.
     let with = daemon.run(&["new", "--with", &id, "--cwd", cwd, "--", shell()]);
     assert_eq!(daemon.info(&with).cwd, tree.path);
     let other = daemon.run(&["new", "--cwd", cwd, "--", shell()]);
-    assert_eq!(daemon.info(&other).cwd, project);
+    assert_eq!(daemon.info(&other).cwd, task.project);
     let inside = daemon.run(&["new", "--cwd", tree.path.to_str().unwrap(), "--", &claude]);
     assert_eq!(daemon.info(&inside).task, task.id);
 
@@ -831,6 +831,32 @@ fn new_tasks_get_only_the_ignored_files_that_the_user_chose() {
     assert!(!outside.current_dir(&project).output().unwrap().status.success());
     daemon.run_in(&project, &["copies", "--none"]);
     assert!(!new().join(".env").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_project_reached_through_a_link_is_the_same_project() {
+    let daemon = Daemon::new();
+    let project = daemon.repository();
+    let link = daemon.path().join("link");
+    std::os::unix::fs::symlink(&project, &link).unwrap();
+    std::fs::create_dir(project.join("inside")).unwrap();
+    std::fs::write(project.join("inside/b.txt"), "b\n").unwrap();
+    daemon.git(&project, &["add", "."]);
+    daemon.git(&project, &["commit", "--quiet", "--message=inside"]);
+    daemon.run(&["daemon", "start"]);
+    let new = |folder: &Path| {
+        let cwd = folder.to_str().unwrap();
+        daemon.run(&["new", "--worktree", "--cwd", cwd, "--", shell()]);
+    };
+    new(&project);
+    new(&link.join("inside"));
+    let overview = daemon.overview();
+    assert_eq!(overview.projects.len(), 1);
+    assert_eq!(overview.tasks[0].project, overview.tasks[1].project);
+    // It runs in the worktree and not in the project itself.
+    let tree = &overview.tasks[1].worktree.as_ref().unwrap().path;
+    assert_eq!(overview.sessions[1].cwd, tree.join("inside"));
 }
 
 #[test]

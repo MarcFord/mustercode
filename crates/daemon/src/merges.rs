@@ -153,7 +153,7 @@ impl Daemon {
     pub fn worktrees_of(&self, project: &Path) -> Result<PathBuf> {
         let folder = self.paths.worktrees.join(Project::at(project.to_owned()).name());
         std::fs::create_dir_all(&folder).context("could not make the worktree's folder")?;
-        Ok(folder)
+        Ok(crate::core::real(&folder))
     }
 
     // Prompts
