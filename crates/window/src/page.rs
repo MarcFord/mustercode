@@ -100,6 +100,7 @@ impl EventEmitter<PageEvent> for Page {}
 /// Markdown by an agent or by someone on the internet. A click opens only web
 /// addresses. Images are not loaded: that would tell their server who reads this.
 pub fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>) -> TextView {
+    let text = links_for_images(text.into());
     let none = |_: &SharedUri| ImageSource::Custom(Arc::new(|_, _| None));
     TextView::markdown(id, text).selectable(true).image_source(none).on_link_click(
         |address, _, _, cx| {
@@ -109,6 +110,52 @@ pub fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Text
             }
         },
     )
+}
+
+/// A link in place of each image, except in code.
+fn links_for_images(text: SharedString) -> SharedString {
+    if !text.contains("![") && !text.contains("<img") {
+        return text;
+    }
+    let mut in_code = false;
+    let line = |line: &str| {
+        let fence = line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~");
+        in_code ^= fence;
+        if fence || in_code { line.to_owned() } else { links_in_line(line) }
+    };
+    text.split_inclusive('\n').map(line).collect::<String>().into()
+}
+
+fn links_in_line(line: &str) -> String {
+    let mut shown = String::new();
+    let mut rest = line;
+    while let Some(at) = [rest.find("!["), rest.find("<img")].into_iter().flatten().min() {
+        let (before, image) = rest.split_at(at);
+        shown += before;
+        // An odd number of these means that this is in code, and `vec![` is too.
+        let code = shown.matches('`').count() % 2 == 1 || before.ends_with(char::is_alphanumeric);
+        let found = if code { None } else { image_link(image) };
+        let (link, length) = found.unwrap_or_else(|| (image[..2].to_owned(), 2));
+        shown += &link;
+        rest = &image[length..];
+    }
+    shown + rest
+}
+
+/// The link for an image at the start of a text, and the length of the image.
+fn image_link(text: &str) -> Option<(String, usize)> {
+    if let Some(after) = text.strip_prefix("![") {
+        let (name, address) = after.split_once("](")?;
+        let name = if name.is_empty() { String::new() } else { format!(": {name}") };
+        // The address stays as it is.
+        (!name.contains(['[', ']'])).then_some(())?;
+        return Some((format!("[Image{name}]("), text.len() - address.len()));
+    }
+    let end = text.find('>')? + 1;
+    let source = text[..end].split_once("src=")?.1;
+    let quote = source.chars().next().filter(|first| matches!(first, '"' | '\''))?;
+    let address = source[1..].split(quote).next()?;
+    Some((format!("[Image]({address})"), end))
 }
 
 /// Such as "3 h ago".
@@ -442,6 +489,12 @@ impl Page {
     fn name(&self) -> String {
         match &self.subject {
             Subject::Topic(id) if id.kind == TopicKind::Issue => format!("Issue {id}"),
+            // GitHub has its own name for it.
+            Subject::Topic(id)
+                if self.discussion().is_some_and(|found| found.topic.url.contains("/pull/")) =>
+            {
+                format!("Pull request #{}", id.number)
+            }
             Subject::Topic(id) => format!("Merge request {id}"),
             Subject::Pipeline => "Pipeline".into(),
             Subject::Log(check) => format!("Log of {}", check.name),
@@ -581,7 +634,9 @@ impl Page {
             true => "*Nothing is written here.*".to_owned(),
             false => found.text.clone(),
         };
-        v_flex()
+        let head = v_flex()
+            .w_full()
+            .min_w_0()
             .p_3()
             .gap_3()
             .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(topic.title.clone()))
@@ -591,8 +646,9 @@ impl Page {
             .when(found.cut, |view| {
                 let text = "There are more comments than these. See the rest in the browser.";
                 view.child(div().text_sm().text_color(warning).child(text))
-            })
-            .into_any_element()
+            });
+        // As wide as the page. Without this, long lines would not be broken.
+        div().w_full().child(head).into_any_element()
     }
 
     fn thread(&self, index: usize, thread: &Thread, cx: &mut Context<Self>) -> AnyElement {
@@ -834,6 +890,20 @@ mod tests {
     use core::prelude::v1::test;
 
     use super::*;
+
+    #[test]
+    fn images_become_links() {
+        let shown = |text: &'static str| links_for_images(text.into()).to_string();
+        assert_eq!(shown("a ![b](https://c/d) e"), "a [Image: b](https://c/d) e");
+        assert_eq!(
+            shown("![](x)\n<img width=\"9\" src=\"https://c\">"),
+            "[Image](x)\n[Image](https://c)"
+        );
+        for same in ["`![b](c)`", "```\n![b](c)\n```", "vec![1](2)", "![ no", "<img é", "a <img>"]
+        {
+            assert_eq!(shown(same), same);
+        }
+    }
 
     #[test]
     fn times_are_short() {

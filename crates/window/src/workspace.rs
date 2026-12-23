@@ -1432,7 +1432,13 @@ impl Workspace {
             .justify_center()
             .gap_4()
             .child(div().text_color(cx.theme().muted_foreground).child(text))
-            .when(!empty, |v| v.child(button("start", "New task", Command::NewTask)))
+            .when(!empty, |v| {
+                v.child(button("start", "New task", Command::NewTask)).child(button(
+                    "issues",
+                    "Show the issues",
+                    Command::Issues,
+                ))
+            })
             .child(button("open", "Open a project", Command::OpenProject))
     }
 
