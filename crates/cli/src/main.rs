@@ -323,7 +323,7 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             let mut worked = false;
-            wait_until(client, before.id, |info| {
+            wait_until(client, before.clone(), |info| {
                 worked |= info.state == State::Working;
                 let stopped = worked && info.state != State::Working;
                 stopped || info.turns > before.turns || info.state == State::NeedsYou
@@ -354,7 +354,7 @@ fn main() -> Result<()> {
         Command::Cancel { session } => act(&session, |session| Request::Cancel { session }),
         Command::Wait { session } => {
             let (client, info) = find(&session)?;
-            wait_until(client, info.id, |info| info.state != State::Working)
+            wait_until(client, info, |info| info.state != State::Working)
         }
         Command::Rename { session, name } => {
             act(&session, |session| Request::Rename { session, name })
@@ -638,25 +638,21 @@ fn find(wanted: &str) -> Result<(Client, SessionInfo)> {
     }
 }
 
+/// `info` is what the client was told first. Asking again would give an answer
+/// that is newer than events which are still to be read.
 fn wait_until(
     mut client: Client,
-    session: SessionId,
+    mut info: SessionInfo,
     mut enough: impl FnMut(&SessionInfo) -> bool,
 ) -> Result<()> {
-    let mut sessions = sessions(&mut client)?;
-    loop {
-        let info = sessions.iter().find(|info| info.id == session);
-        let info = info.context("the session was closed")?;
-        if enough(info) || info.state == State::Exited {
-            println!("{}", info.state.label());
-            return Ok(());
+    while !enough(&info) && info.state != State::Exited {
+        if let Event::Overview(overview) = client.receiver.event()? {
+            let same = overview.sessions.into_iter().find(|other| other.id == info.id);
+            info = same.context("the session was closed")?;
         }
-        sessions = loop {
-            if let Event::Overview(overview) = client.receiver.event()? {
-                break overview.sessions;
-            }
-        };
     }
+    println!("{}", info.state.label());
+    Ok(())
 }
 
 fn print_sessions(sessions: &[SessionInfo]) {

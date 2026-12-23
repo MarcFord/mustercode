@@ -10,8 +10,9 @@ use std::{
 
 use mustercode_protocol::{
     About, Against, Call, Changes, CheckState, Comment, Content, DIR_VARIABLE, DebugState,
-    DebugStep, DocumentEdit, Event, Help, Leftover, Overview, PROTOCOL, Request, Response, Review,
-    SESSION_VARIABLE, ServerMessage, SessionInfo, Standing, State, connect, receive, send,
+    DebugStep, DocumentEdit, Event, Help, Kind, Leftover, Listener, Overview, PROTOCOL, Request,
+    Response, Review, SESSION_VARIABLE, ServerMessage, SessionInfo, Standing, State, connect,
+    receive, send,
 };
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -523,6 +524,71 @@ fn messages_reach_only_agents_that_can_take_them() {
     tell("2").unwrap();
     let log = daemon.run_in(&project, &["messages"]);
     assert_eq!(log.matches("refused, step").count(), 2, "{log}");
+}
+
+/// The test is the daemon here, to send news at the worst moment.
+#[test]
+fn old_news_does_not_end_the_wait_for_an_agent() {
+    let dir = Daemon::new();
+    let listener = Listener::bind(dir.path().join("daemon.sock")).unwrap();
+    let overview = |state| Overview {
+        sessions: vec![SessionInfo {
+            id: 1,
+            task: 1,
+            kind: Kind::Acp,
+            command: vec!["agent".into()],
+            cwd: dir.path().to_owned(),
+            name: None,
+            title: None,
+            agent: None,
+            state,
+            since: 0,
+            asks: vec![],
+            turns: 0,
+            unattended: None,
+            pid: None,
+            exit_code: None,
+            note: None,
+        }],
+        ..Overview::default()
+    };
+    let tell = |mut to: &mustercode_protocol::Stream, state| {
+        send(&mut to, &ServerMessage::Event(Event::Overview(overview(state)))).unwrap();
+    };
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| dir.run(&["prompt", "--wait", "1", "go"]));
+        let (stream, _) = listener.accept().unwrap();
+        let mut input = std::io::BufReader::new(&stream);
+        let mut prompted = false;
+        while let Ok(Some(Call { id, request })) = receive(&mut input) {
+            let answer = match request {
+                Request::Hello { .. } => {
+                    Response::Hello { protocol: PROTOCOL, version: String::new(), pid: 1 }
+                }
+                Request::Watch if prompted => Response::Overview(overview(State::Working)),
+                Request::Watch => Response::Overview(overview(State::Idle)),
+                _ => {
+                    prompted = true;
+                    tell(&stream, State::Idle);
+                    Response::Done
+                }
+            };
+            send(&mut &stream, &ServerMessage::Reply { id, result: Ok(answer) }).unwrap();
+            if prompted {
+                // Time for a client that asks again to do so.
+                let later = stream.try_clone().unwrap();
+                scope.spawn(move || {
+                    std::thread::sleep(Duration::from_millis(500));
+                    for state in [State::Working, State::NeedsYou] {
+                        let news = ServerMessage::Event(Event::Overview(overview(state)));
+                        // It may have stopped already.
+                        let _ = send(&mut &later, &news);
+                    }
+                });
+            }
+        }
+        assert_eq!(waiting.join().unwrap(), "needs-you");
+    });
 }
 
 #[test]
