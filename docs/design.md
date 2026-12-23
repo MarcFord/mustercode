@@ -195,6 +195,9 @@ an i7-12700KF with an RTX 3060, at 1920x1080:
 | Processor time while nothing happens | None | None after the start |
 | Processor time for 80 lines a second | 2% of a core | 1% |
 
+On a 4K screen the last one is 5 to 6%, with old and new builds alike, which is over
+the budget there. Everything else is the same after stage 5.
+
 The graphics driver's libraries come on top: 87 MB in all, with shared memory
 counted in part. We cannot make those smaller.
 
