@@ -7,8 +7,8 @@ use std::{path::PathBuf, rc::Rc, sync::mpsc};
 use gpui_kit::{test::TestWindowExt as _, *};
 use mustercode_protocol::{
     About, Against, Agent, Ask, Call, Changes, Check, CheckState, Checks, Comment, Content,
-    Discussion, Event, Frame, Item, Kind, Leftover, Merge, MergeWay, Overview, PastPrompt,
-    PermissionOption, Post, Proposal, Request, Response, Review, Run as Cells, Search,
+    Discussion, Event, Fate, Frame, Item, Kind, Leftover, Merge, MergeWay, Message, Overview,
+    PastPrompt, PermissionOption, Post, Proposal, Request, Response, Review, Run as Cells, Search,
     ServerMessage, SessionId, SessionInfo, Standing, State, Style, TaskMerge, Thread, Topic,
     TopicChange, TopicId, TopicKind, Transcript, Unfinished, Worktree,
 };
@@ -844,4 +844,44 @@ fn a_half_written_issue_is_kept(cx: &mut TestAppContext) {
     test.run(Command::NewIssue, cx);
     test.press(SEND, cx);
     assert!(!test.asked().iter().any(|r| matches!(r, Request::NewIssue { .. })));
+}
+
+#[gpui_kit::test]
+fn the_user_decides_about_a_long_chain_of_agents(cx: &mut TestAppContext) {
+    let message = |id| Message {
+        id,
+        time: 1,
+        project: "/a".into(),
+        from: 1,
+        to: 2,
+        sender: "claude 1".into(),
+        receiver: "claude 2".into(),
+        depth: 6,
+        text: "go on".into(),
+        fate: Fate::Held,
+    };
+    let held = Overview { held: vec![message(7), message(8)], ..three() };
+    let test = Test::new(held, cx);
+    test.asked();
+    // No agent waits, so this goes to the inbox.
+    test.run(Command::NextNeedsYou, cx);
+    test.asked();
+    test.press("3", cx);
+    assert_eq!(test.asked(), []);
+    test.press("1", cx);
+    assert_eq!(test.asked(), [Request::Release { message: 7, send: true }]);
+    test.press("down", cx);
+    test.press("2", cx);
+    assert_eq!(test.asked(), [Request::Release { message: 8, send: false }]);
+    test.press("enter", cx);
+    assert!(test.asked().contains(&Request::Look { session: Some(2) }));
+}
+
+#[gpui_kit::test]
+fn the_limit_for_agents_is_chosen_per_project(cx: &mut TestAppContext) {
+    let test = Test::new(three(), cx);
+    test.run(Command::ChainLimit, cx);
+    test.press("enter", cx);
+    let never = Request::SetChainLimit { project: "/a".into(), limit: Some(0) };
+    assert!(test.asked().contains(&never));
 }

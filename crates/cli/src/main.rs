@@ -13,9 +13,10 @@ use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand};
 use mustercode_daemon::{agents, environment, platform};
 use mustercode_protocol::{
-    Against, CheckState, Client, Content, Event, Item, Kind, Leftover, Outcome, Overview, Project,
-    Proposal, Request, Response, Screen, Search, SessionId, SessionInfo, SessionSpec, State,
-    TaskId, TerminalSize, TopicId, TopicKind, Transcript, own_session,
+    Against, CHAIN_LIMIT, CheckState, Client, Content, Event, Item, Kind, Leftover, Message,
+    Outcome, Overview, Project, Proposal, Request, Response, Screen, Search, SessionId,
+    SessionInfo, SessionSpec, State, TaskId, TerminalSize, TopicId, TopicKind, Transcript,
+    own_session,
 };
 
 /// Run and watch many coding agents. Without a command, lists the sessions.
@@ -105,6 +106,21 @@ enum Command {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// List the other agents in this project. Inside a session, `prompt` sends
+    /// them a message, `wait` waits for them and `read` shows what they did
+    Peers,
+    /// List what the agents of this project told each other, newest first
+    Messages {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Send a message between agents that was held back. `messages` shows them
+    Release { message: u64 },
+    /// Drop a message between agents that was held back
+    Discard { message: u64 },
+    /// Set how often this project's agents may prompt each other after a prompt
+    /// of yours. 0 is never. Without a number, prints it
+    Chains { limit: Option<u32> },
     /// Answer an agent's permission request. `read` shows the choices
     Answer { session: String, request: u64, option: String },
     /// Stop an ACP agent's current turn
@@ -413,6 +429,32 @@ fn main() -> Result<()> {
             println!("{made}");
             Ok(())
         }
+        Command::Peers => peers(),
+        Command::Messages { limit } => {
+            let project = std::env::current_dir()?;
+            let Response::Messages(messages) = ask(Request::Messages { project, limit })? else {
+                bail!("unexpected answer");
+            };
+            for message in &messages {
+                let (from, to) = (safe(&message.sender), safe(&message.receiver));
+                let Message { id, depth, fate, .. } = message;
+                println!("{id}  {from} to {to}  {}, step {depth}", fate.label());
+                message.text.lines().for_each(|line| println!("    {}", safe(line)));
+            }
+            Ok(())
+        }
+        Command::Release { message } => ask(Request::Release { message, send: true }).map(drop),
+        Command::Discard { message } => ask(Request::Release { message, send: false }).map(drop),
+        Command::Chains { limit } => {
+            let here = std::env::current_dir()?;
+            if limit.is_some() {
+                return ask(Request::SetChainLimit { project: here, limit }).map(drop);
+            }
+            let mut client = Client::connect()?.context("the daemon is not running")?;
+            let project = project_at(&overview(&mut client)?, &here);
+            println!("{}", project.and_then(|project| project.chain_limit).unwrap_or(CHAIN_LIMIT));
+            Ok(())
+        }
         Command::Push { task } => ask(Request::Push { task }).map(drop),
         Command::Copies { files, none } => {
             let project = std::env::current_dir()?;
@@ -422,11 +464,7 @@ fn main() -> Result<()> {
             let Response::Overview(overview) = ask(Request::Watch)? else {
                 bail!("unexpected answer");
             };
-            // The innermost one, if one is in another.
-            let holds = |other: &&Project| is_in(&project, &other.path);
-            let all = overview.projects.iter().filter(holds);
-            let found = all.max_by_key(|other| other.path.as_os_str().len());
-            found
+            project_at(&overview, &project)
                 .iter()
                 .flat_map(|found| &found.copies)
                 .for_each(|file| println!("{}", safe(file)));
@@ -665,6 +703,35 @@ fn print_transcript(transcript: &Transcript) {
 /// An agent's text must not be able to control the user's terminal.
 fn safe(text: &str) -> String {
     text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
+}
+
+/// The project of a folder: the innermost one, if one is in another.
+fn project_at(overview: &Overview, folder: &Path) -> Option<Project> {
+    let holding = overview.projects.iter().filter(|project| is_in(folder, &project.path));
+    holding.max_by_key(|project| project.path.as_os_str().len()).cloned()
+}
+
+fn peers() -> Result<()> {
+    let mut client = Client::connect()?.context("the daemon is not running")?;
+    let overview = overview(&mut client)?;
+    let own = own_session();
+    let task = |id| overview.tasks.iter().find(|task| task.id == id);
+    let inside = overview.sessions.iter().find(|session| Some(session.id) == own);
+    let project = match inside.and_then(|session| task(session.task)) {
+        Some(task) => Some(task.project.clone()),
+        None => project_at(&overview, &std::env::current_dir()?).map(|project| project.path),
+    };
+    let agents = overview.sessions.iter().filter(|session| {
+        (session.agent.is_some() || session.kind == Kind::Acp)
+            && Some(session.id) != own
+            && task(session.task).map(|task| &task.project) == project.as_ref()
+    });
+    let agents: Vec<SessionInfo> = agents.cloned().collect();
+    match agents.is_empty() {
+        true => println!("No other agents in this project."),
+        false => print_sessions(&agents),
+    }
+    Ok(())
 }
 
 /// Links and the short names of Windows give a folder more than one name.

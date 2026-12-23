@@ -409,7 +409,6 @@ fn programs_in_a_session_can_look_but_not_control() {
     assert!(inside(&["read", "1"]).status.success());
     for arguments in [
         &["send", "1", "x"][..],
-        &["prompt", "1", "x"],
         &["close", "1"],
         &["new", "--", "sh"],
         &["copies", ".env"],
@@ -420,6 +419,110 @@ fn programs_in_a_session_can_look_but_not_control() {
         assert!(text(&output.stderr).contains("may not control"), "{arguments:?}");
     }
     assert_eq!(daemon.list().len(), 2);
+}
+
+/// As a program in that session does it.
+fn from_session(daemon: &Daemon, session: &str, arguments: &[&str]) -> Result<String, String> {
+    let output = daemon.command(arguments).env(SESSION_VARIABLE, session).output().unwrap();
+    match output.status.success() {
+        true => Ok(text(&output.stdout)),
+        false => Err(text(&output.stderr)),
+    }
+}
+
+#[test]
+fn agents_prompt_each_other_until_the_limit() {
+    let daemon = Daemon::new().quiet();
+    let project = daemon.repository();
+    let claude = daemon.fake("claude");
+    let cwd = project.to_str().unwrap();
+    for _ in 0..2 {
+        daemon.run(&["new", "--here", "--cwd", cwd, "--", &claude]);
+    }
+    let settled = |session: &str| {
+        daemon.until("settled", || {
+            matches!(daemon.info(session).state, State::Idle | State::Done).then_some(())
+        });
+    };
+    let tell = |from: &str, to: &str, text: &str| {
+        settled(to);
+        from_session(&daemon, from, &["prompt", to, text])
+    };
+    settled("1");
+    settled("2");
+    assert!(from_session(&daemon, "1", &["peers"]).unwrap().contains("claude"));
+    daemon.run_in(&project, &["chains", "3"]);
+    assert_eq!(daemon.run_in(&project, &["chains"]), "3");
+
+    daemon.run(&["prompt", "1", "begin"]);
+    tell("1", "2", "one").unwrap();
+    let shown = daemon.until_shows("2", "one");
+    assert!(shown.contains("not from the user"), "{shown}");
+    tell("2", "1", "two").unwrap();
+    // The count outlives the daemon.
+    daemon.until_shows("1", "two");
+    daemon.run(&["daemon", "stop"]);
+    daemon.run(&["daemon", "start"]);
+    tell("1", "2", "three").unwrap();
+    assert!(tell("2", "1", "four").unwrap_err().contains("the limit"));
+    assert!(tell("2", "1", "five").unwrap_err().contains("still waits"));
+    let held = daemon.overview().held;
+    assert_eq!((held.len(), held[0].text.as_str(), held[0].depth), (1, "four", 4));
+    assert!(!daemon.run(&["read", "1"]).contains("four"));
+
+    // Only the user decides, and then the agents can go on.
+    let id = held[0].id.to_string();
+    assert!(from_session(&daemon, "2", &["release", &id]).is_err());
+    assert!(from_session(&daemon, "2", &["chains", "99"]).is_err());
+    settled("1");
+    daemon.run(&["release", &id]);
+    daemon.until_shows("1", "four");
+    assert!(daemon.overview().held.is_empty());
+    tell("1", "2", "six").unwrap();
+
+    let log = daemon.run_in(&project, &["messages"]);
+    assert_eq!(log.lines().filter(|line| line.contains("sent, step")).count(), 5, "{log}");
+    assert!(log.contains("six") && !log.contains("five"), "{log}");
+
+    // A prompt of the user starts a new chain, and 0 forbids all.
+    settled("2");
+    daemon.run(&["prompt", "2", "again"]);
+    tell("2", "1", "seven").unwrap();
+    daemon.run_in(&project, &["chains", "0"]);
+    assert!(tell("1", "2", "eight").unwrap_err().contains("does not let"));
+}
+
+#[test]
+fn messages_reach_only_agents_that_can_take_them() {
+    let daemon = Daemon::new().quiet();
+    let project = daemon.repository();
+    let claude = daemon.fake("claude");
+    let cwd = project.to_str().unwrap();
+    daemon.run(&["new", "--here", "--cwd", cwd, "--", &claude]);
+    daemon.run(&["new", "--here", "--cwd", cwd, "--", &claude]);
+    daemon.run(&["new", "--here", "--cwd", cwd, "--", shell()]);
+    let elsewhere = daemon.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    daemon.run(&["new", "--here", "--cwd", elsewhere.to_str().unwrap(), "--", &claude]);
+    for session in ["1", "2", "4"] {
+        daemon.until_state(session, State::Idle);
+    }
+    let tell = |to: &str| from_session(&daemon, "1", &["prompt", to, "hello"]);
+    // In a shell it would run as a command.
+    assert!(tell("3").unwrap_err().contains("not an agent"));
+    assert!(tell("4").unwrap_err().contains("another project"));
+    assert!(tell("1").unwrap_err().contains("itself"));
+    // It would be sent together with what the user has typed so far.
+    daemon.run(&["send", "2", "half a sen"]);
+    assert!(tell("2").unwrap_err().contains("the user is writing"));
+    daemon.run(&["send", "2", "tence, ask\r"]);
+    daemon.until_state("2", State::NeedsYou);
+    assert!(tell("2").unwrap_err().contains("waiting for"));
+    daemon.run(&["send", "2", "yes\r"]);
+    daemon.until_state("2", State::Done);
+    tell("2").unwrap();
+    let log = daemon.run_in(&project, &["messages"]);
+    assert_eq!(log.matches("refused, step").count(), 2, "{log}");
 }
 
 #[test]

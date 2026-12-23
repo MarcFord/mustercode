@@ -14,6 +14,7 @@ use std::{
 use anyhow::Result;
 use mustercode_protocol::{PastPrompt, private_append, write_private};
 use regex_lite::Regex;
+use serde::Serialize;
 
 use crate::environment::Environment;
 
@@ -23,7 +24,11 @@ const REMOVED: &str = "[removed]";
 
 pub fn add(file: &Path, project: PathBuf, text: &str, environment: &Environment) -> Result<()> {
     let time = seconds();
-    let prompt = PastPrompt { time, project, text: without_secrets(text, environment) };
+    append(file, &PastPrompt { time, project, text: without_secrets(text, environment) })
+}
+
+/// Adds a line to a file that is not allowed to grow for ever.
+pub fn append(file: &Path, entry: &impl Serialize) -> Result<()> {
     if std::fs::metadata(file).is_ok_and(|data| data.len() > MAX_SIZE) {
         let old = std::fs::read_to_string(file)?;
         let middle = old.len() - old.len() / 2;
@@ -31,7 +36,7 @@ pub fn add(file: &Path, project: PathBuf, text: &str, environment: &Environment)
         let start = start.map_or(old.len(), |line| middle + line + 1);
         write_private(file, &old.as_bytes()[start..])?;
     }
-    let mut line = serde_json::to_vec(&prompt)?;
+    let mut line = serde_json::to_vec(entry)?;
     line.push(b'\n');
     private_append(file)?.write_all(&line)?;
     Ok(())
@@ -59,7 +64,7 @@ pub fn seconds() -> u64 {
 
 /// Removes the values of variables that hold secrets, and what looks like a
 /// key. This cannot know every secret.
-fn without_secrets(text: &str, environment: &Environment) -> String {
+pub fn without_secrets(text: &str, environment: &Environment) -> String {
     static KEYS: OnceLock<Regex> = OnceLock::new();
     let keys = KEYS.get_or_init(|| {
         let keys = [

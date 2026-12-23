@@ -67,6 +67,24 @@ mustercode land 1                   # move the base branch to the task's branch
 mustercode finish 1                 # close it, unless work would be lost
 ```
 
+## Agents working together
+
+Agents in the same project can prompt each other. Tell one to do so, for example:
+"Ask the other agent to review this. Use `mustercode peers` and `mustercode prompt`."
+
+| Command, for you and for agents | |
+| --- | --- |
+| `mustercode peers` | The other agents in this project and what they do |
+| `mustercode prompt 2 "..." --wait` | Prompt one, and wait until it has finished |
+| `mustercode read 2` | What is on its screen |
+
+Every message is written down: **Show what the agents told each other** in the
+commands, or `mustercode messages`. After one prompt of yours, agents can prompt
+each other 5 times. Then the next message waits in the inbox, where you send or
+discard it. **Choose how often agents may prompt each other** changes this for a
+project, and "Never" turns it off. An agent that acts without asking also does
+what other agents tell it.
+
 ## Code
 
 The editor uses the language servers that you have installed: `gopls`,

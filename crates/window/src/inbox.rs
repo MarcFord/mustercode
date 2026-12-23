@@ -5,50 +5,111 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use mustercode_protocol::{Project, Request, SessionId, SessionInfo, State};
+use mustercode_protocol::{Message, Project, Request, SessionId, SessionInfo, State};
 
 use crate::{
-    model::{OverviewExt as _, session_program, state_text},
+    model::{OverviewExt as _, clean, session_program, state_text},
     theme::state_color,
     workspace::Workspace,
 };
 
+/// Something in the inbox.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Entry {
+    /// A message between agents, by its id.
+    Held(u64),
+    Session(SessionId),
+}
+
 impl Workspace {
+    fn inbox_entries(&self) -> Vec<Entry> {
+        let held = self.overview.held.iter().map(|message| Entry::Held(message.id));
+        let sessions = self.overview.inbox().into_iter().map(|session| Entry::Session(session.id));
+        held.chain(sessions).collect()
+    }
+
     /// The marked entry, or the first one.
-    fn marked(&self) -> Option<(usize, SessionInfo)> {
-        let inbox = self.overview.inbox();
-        let at = self.marked.and_then(|id| inbox.iter().position(|session| session.id == id));
+    fn marked(&self) -> Option<(usize, Entry)> {
+        let entries = self.inbox_entries();
+        let at = self.marked.and_then(|marked| entries.iter().position(|entry| *entry == marked));
         let at = at.unwrap_or(0);
-        inbox.get(at).map(|session| (at, (*session).clone()))
+        entries.get(at).map(|entry| (at, *entry))
     }
 
     /// Up and Down choose an entry, Enter goes to it, and a number gives the
     /// answer with that number.
     fn inbox_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
-        let Some((at, session)) = self.marked().filter(|_| !key.modifiers.modified()) else {
+        let Some((at, entry)) = self.marked().filter(|_| !key.modifiers.modified()) else {
             return;
         };
         let move_to = |index: usize| {
-            let inbox = self.overview.inbox();
-            inbox.get(index.min(inbox.len() - 1)).map(|session| session.id)
+            let entries = self.inbox_entries();
+            entries.get(index.min(entries.len() - 1)).copied()
         };
-        match key.key.as_str() {
-            "up" => self.marked = move_to(at.saturating_sub(1)),
-            "down" => self.marked = move_to(at + 1),
-            "enter" => self.open_session(session.id, window, cx),
-            number => {
+        match (key.key.as_str(), entry) {
+            ("up", _) => self.marked = move_to(at.saturating_sub(1)),
+            ("down", _) => self.marked = move_to(at + 1),
+            ("enter", Entry::Session(id)) => self.open_session(id, window, cx),
+            ("enter", Entry::Held(id)) => {
+                let held = self.overview.held.iter().find(|message| message.id == id);
+                if let Some(to) = held.map(|message| message.to) {
+                    self.open_session(to, window, cx);
+                }
+            }
+            ("1", Entry::Held(id)) => self.release(id, true),
+            ("2", Entry::Held(id)) => self.release(id, false),
+            (_, Entry::Held(_)) => return,
+            (number, Entry::Session(id)) => {
                 let number = number.parse::<usize>().ok().and_then(|number| number.checked_sub(1));
                 // The answer is for what is on the screen, so never for more
                 // than the first request.
-                let ask = session.asks.first();
+                let ask = self.overview.session(id).and_then(|session| session.asks.first());
                 let answer = ask.and_then(|ask| Some((ask.request?, ask.options.get(number?)?)));
                 let Some((request, option)) = answer else { return };
-                self.answer(session.id, request, option.id.clone());
+                self.answer(id, request, option.id.clone());
             }
         }
         cx.stop_propagation();
         cx.notify();
+    }
+
+    fn release(&self, message: u64, send: bool) {
+        self.link.send(Request::Release { message, send });
+    }
+
+    /// Shows all of the text, because the user decides about all of it.
+    fn held(&self, message: &Message, marked: bool, cx: &mut Context<Self>) -> AnyElement {
+        let (id, theme) = (message.id, cx.theme());
+        let project = Project::at(message.project.clone()).name();
+        let who = format!("{} wants to prompt {}", message.sender, message.receiver);
+        let steps = message.depth.saturating_sub(1);
+        let times = if steps == 1 { "once".to_owned() } else { format!("{steps} times") };
+        let why = format!("{project} · agents prompted each other {times} since your prompt");
+        let button = |number, label: &'static str, send| {
+            Button::new((label, id as usize))
+                .label(format!("{number}  {label}"))
+                .small()
+                .outline()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.release(id, send);
+                    cx.stop_propagation();
+                }))
+        };
+        let buttons = [button(1, "Send", true), button(2, "Discard", false)];
+        let text: Vec<_> = message.text.lines().map(|line| div().child(clean(line))).collect();
+        v_flex()
+            .id(("held", id as usize))
+            .p_3()
+            .gap_1()
+            .rounded_md()
+            .border_1()
+            .border_color(if marked { theme.ring } else { theme.border })
+            .child(div().text_color(state_color(State::NeedsYou, cx)).child(clean(&who)))
+            .child(div().text_color(theme.muted_foreground).child(clean(&why)))
+            .child(v_flex().children(text))
+            .child(h_flex().flex_wrap().gap_2().children(buttons))
+            .into_any_element()
     }
 
     fn answer(&self, session: SessionId, request: u64, option: String) {
@@ -108,13 +169,22 @@ impl Workspace {
 
     pub fn inbox_view(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let marked = self.marked().map(|(at, _)| at);
-        let sessions: Vec<SessionInfo> = self.overview.inbox().into_iter().cloned().collect();
-        let empty = sessions.is_empty();
-        let entries: Vec<_> = sessions
-            .iter()
+        let entries: Vec<AnyElement> = self
+            .inbox_entries()
+            .into_iter()
             .enumerate()
-            .map(|(at, session)| self.entry(session, marked == Some(at), cx))
+            .filter_map(|(at, entry)| {
+                let marked = marked == Some(at);
+                Some(match entry {
+                    Entry::Held(id) => {
+                        let held = self.overview.held.iter().find(|message| message.id == id)?;
+                        self.held(held, marked, cx)
+                    }
+                    Entry::Session(id) => self.entry(self.overview.session(id)?, marked, cx),
+                })
+            })
             .collect();
+        let empty = entries.is_empty();
         let muted = cx.theme().muted_foreground;
         v_flex()
             .id("inbox-view")

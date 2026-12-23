@@ -7,7 +7,7 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result};
 use mustercode_protocol::{
-    Project, SessionId, SessionSpec, TaskId, TaskInfo, TerminalSize, write_private,
+    Message, Project, SessionId, SessionSpec, TaskId, TaskInfo, TerminalSize, write_private,
 };
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +22,10 @@ pub struct Saved {
     pub last_task: TaskId,
     #[serde(default)]
     pub tasks: Vec<TaskInfo>,
+    #[serde(default)]
+    pub last_message: u64,
+    #[serde(default)]
+    pub held: Vec<Message>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -32,6 +36,9 @@ pub struct SavedSession {
     pub conversation: Option<String>,
     /// The program ended by itself, so it must not start again by itself.
     pub ended: bool,
+    /// So that a restart does not make a chain of agents start anew.
+    #[serde(default)]
+    pub depth: u32,
 }
 
 pub fn load(path: &Path) -> Result<Saved> {
@@ -70,6 +77,7 @@ mod tests {
             size: TerminalSize::default(),
             conversation: Some("abc".into()),
             ended: false,
+            depth: 2,
         };
         let saved = Saved { last_id: 3, sessions: vec![session], ..Saved::default() };
         save(&path, &saved).unwrap();

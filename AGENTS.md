@@ -8,7 +8,8 @@ decisions and marks which are still proposed.
 
 Stage 0 is done. `spikes/stage0` is a throwaway prototype, not the product: read
 its README for lessons, but do not build on its code.
-Stage 5 (language servers and debugging) is built and on its branch.
+Stages 5 (language servers and debugging) and 6 (agents working together) are
+built and on their branches.
 Stages 1 (the daemon and command line tool), 2 (the window), 3 (tasks and
 review) and 4 (GitHub and GitLab) are done and in `crates`.
 `docs/platforms.md` lists what each system lacks.
@@ -55,8 +56,9 @@ Low memory use and speed guide every decision. This is why we use Rust.
 - The daemon must not depend on GPUI or any UI code.
 - Agents may prompt each other only within one project. Log every message and
   enforce the chain limit in the daemon, not in the agents.
-- Until messages are logged and chains are limited, programs inside a session
-  may read other sessions but not control them.
+- Programs inside a session may read other sessions and send them messages
+  (`crates/daemon/src/messages.rs`), but not control them. Only an agent may get a
+  message, never a shell: there it would run as a command.
 - Never send Enter to an agent that is waiting for an answer: it could approve.
 - Only the daemon runs git, in `crates/daemon/src/git.rs`. Never change the
   user's index just to look at changes.

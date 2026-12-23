@@ -13,6 +13,7 @@ mod git;
 mod history;
 mod language;
 mod merges;
+mod messages;
 mod notify;
 pub mod platform;
 mod prompts;

@@ -30,7 +30,7 @@ pub use system::*;
 pub use transport::*;
 
 /// Raised whenever a message changes in a way older peers cannot read.
-pub const PROTOCOL: u32 = 6;
+pub const PROTOCOL: u32 = 7;
 
 /// Set in the environment of every program the daemon starts.
 pub const SESSION_VARIABLE: &str = "MUSTERCODE_SESSION";
@@ -92,7 +92,8 @@ pub enum Request {
         session: SessionId,
         lines: i32,
     },
-    /// Gives an agent its next prompt.
+    /// Gives an agent its next prompt. From a program inside a session it is a
+    /// message to another agent of the same project.
     Prompt {
         session: SessionId,
         text: String,
@@ -366,6 +367,22 @@ pub enum Request {
         contains: String,
         limit: usize,
     },
+    /// What the agents of a project told each other, newest first.
+    Messages {
+        project: PathBuf,
+        limit: usize,
+    },
+    /// Sends a message that was held back, or drops it.
+    Release {
+        message: u64,
+        send: bool,
+    },
+    /// How often agents may prompt each other after one prompt of the user.
+    /// `None` is the usual number, and 0 means never.
+    SetChainLimit {
+        project: PathBuf,
+        limit: Option<u32>,
+    },
     /// Starts an exited session again, resuming its conversation if possible.
     Restart {
         session: SessionId,
@@ -457,6 +474,7 @@ pub enum Response {
     Overview(Overview),
     Text(String),
     Prompts(Vec<PastPrompt>),
+    Messages(Vec<Message>),
     Agents(Vec<Agent>),
     Started {
         session: SessionId,
@@ -527,6 +545,8 @@ pub struct Overview {
     pub tasks: Vec<TaskInfo>,
     pub sessions: Vec<SessionInfo>,
     pub debugging: Vec<Debugging>,
+    /// Messages between agents that wait for the user, oldest first.
+    pub held: Vec<Message>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -536,11 +556,17 @@ pub struct Project {
     /// the user can choose them, because they can hold secrets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copies: Vec<String>,
+    /// How long a chain of agents may get, if not as usual.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_limit: Option<u32>,
 }
+
+/// How often agents may prompt each other after one prompt of the user.
+pub const CHAIN_LIMIT: u32 = 5;
 
 impl Project {
     pub fn at(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into(), copies: vec![] }
+        Self { path: path.into(), copies: vec![], chain_limit: None }
     }
 
     pub fn name(&self) -> String {
@@ -592,6 +618,50 @@ pub struct PastPrompt {
     pub time: u64,
     pub project: PathBuf,
     pub text: String,
+}
+
+/// What one agent told another.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    pub id: u64,
+    /// Seconds since 1970.
+    pub time: u64,
+    pub project: PathBuf,
+    pub from: SessionId,
+    pub to: SessionId,
+    /// What the two were called then.
+    pub sender: String,
+    pub receiver: String,
+    /// The user's prompt was 0, and each message after it adds one.
+    pub depth: u32,
+    /// Without what looks like a secret.
+    pub text: String,
+    pub fate: Fate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fate {
+    /// Written down, and about to be sent.
+    Sending,
+    Sent,
+    /// The receiver could not take it.
+    Refused,
+    /// The chain was too long, so the user decides.
+    Held,
+    Dropped,
+}
+
+impl Fate {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Sending => "sending",
+            Self::Sent => "sent",
+            Self::Refused => "refused",
+            Self::Held => "held",
+            Self::Dropped => "dropped",
+        }
+    }
 }
 
 /// Something an agent wants to know before it goes on.

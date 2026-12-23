@@ -18,8 +18,14 @@ pub fn state_text(state: State) -> &'static str {
 }
 
 /// Titles come from programs, so they are shown on one line without controls.
-fn clean(text: &str) -> String {
-    text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().trim().into()
+pub fn clean(text: &str) -> String {
+    // These change the direction of text, so it could read as something else.
+    let turns = |c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    text.chars()
+        .map(|c| if c.is_control() || turns(c) { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .into()
 }
 
 pub fn is_agent(session: &SessionInfo) -> bool {
@@ -115,7 +121,8 @@ impl OverviewExt for Overview {
     }
 
     fn needing_you(&self) -> usize {
-        self.sessions.iter().filter(|session| session.state == State::NeedsYou).count()
+        let waiting = self.sessions.iter().filter(|session| session.state == State::NeedsYou);
+        waiting.count() + self.held.len()
     }
 }
 
@@ -183,6 +190,7 @@ pub mod tests {
         };
         Overview {
             debugging: vec![],
+            held: vec![],
             projects: vec![Project::at("/b"), Project::at("/a")],
             tasks: tasks.into_iter().map(task).collect(),
             sessions,

@@ -15,8 +15,8 @@ use std::{
 
 use anyhow::{Context as _, Result, bail};
 use mustercode_protocol::{
-    Agent, Ask, Content, DIR_VARIABLE, DocumentEdit, Frame, Help, Kind, Leftover, Overview,
-    PastPrompt, Paths, Project, Report, Review, SESSION_VARIABLE, SessionId, SessionInfo,
+    Agent, Ask, Content, DIR_VARIABLE, DocumentEdit, Frame, Help, Kind, Leftover, Message,
+    Overview, PastPrompt, Paths, Project, Report, Review, SESSION_VARIABLE, SessionId, SessionInfo,
     SessionSpec, State, TaskId, TaskInfo, TerminalSize, TopicId, Worktree, file_uri, uri_file,
 };
 use serde_json::Value;
@@ -60,9 +60,9 @@ pub struct Daemon {
     environment: UserEnvironment,
     pub settings: Settings,
     detector: Detector,
-    sessions: Mutex<Sessions>,
+    pub sessions: Mutex<Sessions>,
     saving: Mutex<()>,
-    prompts: Mutex<()>,
+    pub prompts: Mutex<()>,
     look: Signal,
     pub watched: Watched,
     pub languages: Arc<Languages>,
@@ -73,17 +73,20 @@ pub struct Daemon {
 }
 
 #[derive(Default)]
-struct Sessions {
+pub struct Sessions {
     last_id: SessionId,
-    all: BTreeMap<SessionId, Session>,
-    projects: Vec<Project>,
+    pub all: BTreeMap<SessionId, Session>,
+    pub projects: Vec<Project>,
     last_task: TaskId,
-    tasks: BTreeMap<TaskId, TaskInfo>,
+    pub tasks: BTreeMap<TaskId, TaskInfo>,
+    pub last_message: u64,
+    /// Messages between agents that wait for the user.
+    pub held: Vec<Message>,
 }
 
-struct Session {
-    spec: SessionSpec,
-    task: TaskId,
+pub struct Session {
+    pub spec: SessionSpec,
+    pub task: TaskId,
     size: TerminalSize,
     /// Kept after the program has ended, so that its output can be read.
     program: Option<Program>,
@@ -93,14 +96,18 @@ struct Session {
     conversation: Option<String>,
     raw_title: String,
     title: Option<String>,
-    agent: Option<&'static str>,
+    pub agent: Option<&'static str>,
     foreground: Option<Foreground>,
-    tracker: Tracker,
+    pub tracker: Tracker,
     unattended: Option<bool>,
     asks: Vec<Ask>,
     note: Option<String>,
     /// A prompt that is still being written.
     draft: String,
+    /// How many agents prompted each other to get here. The user's prompt is 0.
+    pub depth: u32,
+    /// The user has typed something into the terminal and not sent it yet.
+    pub typing: bool,
     /// The state that everyone was last told, and since when it has been so.
     announced: State,
     since: u64,
@@ -180,6 +187,8 @@ impl Session {
             asks: vec![],
             note: None,
             draft: String::new(),
+            depth: 0,
+            typing: false,
             announced: State::Unknown,
             since: prompts::seconds(),
         }
@@ -259,6 +268,8 @@ impl Daemon {
             last_id: saved.last_id,
             projects: saved.projects,
             last_task: saved.last_task,
+            last_message: saved.last_message,
+            held: saved.held,
             tasks: saved.tasks.into_iter().map(|task| (task.id, task)).collect(),
             ..Sessions::default()
         };
@@ -266,6 +277,7 @@ impl Daemon {
             let task = sessions.task_for(&old.spec);
             let mut session = Session::new(old.spec, task, old.size);
             session.conversation = old.conversation;
+            session.depth = old.depth;
             if old.ended {
                 session.ended = Some(Ended { code: None, at: Instant::now(), earlier: true });
                 session.note = Some("ended before the daemon was restarted".into());
@@ -326,12 +338,13 @@ impl Daemon {
             tasks: sessions.tasks.values().cloned().collect(),
             sessions: sessions.all.iter().map(|(id, session)| session.info(*id)).collect(),
             debugging: self.debuggers.all(),
+            held: sessions.held.clone(),
         }
     }
 
     /// Tells the clients that something changed, and the user what they should
     /// know. Everything that changes a session ends with this.
-    fn publish(&self) {
+    pub fn publish(&self) {
         let mut news = Vec::new();
         {
             let mut sessions = lock(&self.sessions);
@@ -629,7 +642,7 @@ impl Daemon {
         Ok(())
     }
 
-    fn with<T>(&self, id: SessionId, act: impl FnOnce(&mut Session) -> T) -> Result<T> {
+    pub fn with<T>(&self, id: SessionId, act: impl FnOnce(&mut Session) -> T) -> Result<T> {
         let mut sessions = lock(&self.sessions);
         let session = sessions.all.get_mut(&id).with_context(|| format!("no session {id}"))?;
         Ok(act(session))
@@ -804,7 +817,17 @@ impl Daemon {
     }
 
     pub fn input(&self, id: SessionId, data: String) -> Result<()> {
-        self.terminal(id)?.write(data)
+        let terminal = self.terminal(id)?;
+        self.with(id, |session| {
+            if session.agent.is_some() {
+                session.typing = leaves_text(session.typing, &data);
+            }
+            // An answer to a question goes on with what the agent did.
+            if data.contains('\r') && session.tracker.state != State::NeedsYou {
+                session.depth = 0;
+            }
+        })?;
+        terminal.write(data)
     }
 
     pub fn resize(&self, id: SessionId, size: TerminalSize) -> Result<()> {
@@ -863,12 +886,14 @@ impl Daemon {
 
     /// Gives an agent a prompt, and adds it to the history.
     pub fn send_prompt(&self, id: SessionId, text: String) -> Result<()> {
-        self.deliver(id, text.clone())?;
+        self.deliver(id, text.clone(), false)?;
+        self.with(id, |session| session.depth = 0)?;
         self.remember_prompt(id, &text);
         Ok(())
     }
 
-    fn deliver(&self, id: SessionId, text: String) -> Result<()> {
+    /// `careful` is for text that the user has not seen.
+    pub fn deliver(&self, id: SessionId, text: String, careful: bool) -> Result<()> {
         if text.trim().is_empty() {
             bail!("the prompt is empty");
         }
@@ -877,6 +902,9 @@ impl Daemon {
             Program::Terminal(terminal) => terminal,
         };
         self.refuse_if_asking(id, &terminal)?;
+        if careful {
+            self.refuse_unless_ready(id, &terminal)?;
+        }
         // Control characters could end the paste early or press other keys.
         let text: String = text
             .trim_end()
@@ -893,7 +921,29 @@ impl Daemon {
         }
         std::thread::sleep(BEFORE_ENTER);
         self.refuse_if_asking(id, &terminal)?;
+        if careful {
+            self.refuse_unless_ready(id, &terminal)?;
+        }
         terminal.write("\r")
+    }
+
+    /// In a shell the text would run as a command, and on a screen that we do
+    /// not understand Enter could approve something.
+    fn refuse_unless_ready(&self, id: SessionId, terminal: &Terminal) -> Result<()> {
+        let (own, state, typing) = self.with(id, |session| {
+            (agents::identify(&session.spec.command), session.tracker.state, session.typing)
+        })?;
+        let now = own.or_else(|| look_up(terminal, None).and_then(|found| found.agent));
+        if now.is_none() {
+            bail!("no agent runs in that session");
+        }
+        if !matches!(state, State::Idle | State::Done | State::Working) {
+            bail!("it is not clear whether that agent can take a prompt now");
+        }
+        if typing {
+            bail!("the user is writing to that agent; try again later");
+        }
+        Ok(())
     }
 
     /// Enter would answer an open question, which only the user may do.
@@ -970,6 +1020,7 @@ impl Daemon {
     fn forget(&self, id: SessionId) -> Result<Option<Program>> {
         let session = lock(&self.sessions).remove(id);
         let session = session.with_context(|| format!("no session {id}"))?;
+        lock(&self.sessions).held.retain(|message| message.to != id);
         self.debuggers.keep(|task| self.task(task).is_ok());
         self.save();
         self.publish();
@@ -1235,7 +1286,7 @@ impl Daemon {
         end(&programs);
     }
 
-    fn save(&self) {
+    pub fn save(&self) {
         let _saving = lock(&self.saving);
         let saved = {
             let sessions = lock(&self.sessions);
@@ -1248,12 +1299,15 @@ impl Daemon {
                     .ended
                     .as_ref()
                     .is_some_and(|ended| ended.earlier || ended.at.elapsed() >= ENDING_IS_FINAL),
+                depth: session.depth,
             };
             Saved {
                 last_id: sessions.last_id,
                 sessions: sessions.all.iter().map(save).collect(),
                 projects: sessions.projects.clone(),
                 last_task: sessions.last_task,
+                last_message: sessions.last_message,
+                held: sessions.held.clone(),
                 tasks: sessions.tasks.values().cloned().collect(),
             }
         };
@@ -1313,9 +1367,12 @@ impl Saved {
         for mut project in std::mem::take(&mut self.projects) {
             project.path = real(&project.path);
             match projects.iter_mut().find(|other| other.path == project.path) {
-                // Whichever has a choice of files.
-                Some(same) if same.copies.is_empty() => *same = project,
-                Some(_) => {}
+                Some(same) => {
+                    if same.copies.is_empty() {
+                        same.copies = project.copies;
+                    }
+                    same.chain_limit = same.chain_limit.or(project.chain_limit);
+                }
                 None => projects.push(project),
             }
         }
@@ -1354,6 +1411,17 @@ fn in_folder_of(task: &TaskInfo, directory: &Path) -> PathBuf {
     .unwrap_or_else(|| worktree.path.clone())
 }
 
+/// Whether a key or a paste leaves something in the agent's input that has not
+/// been sent. `before` is whether there was something already.
+fn leaves_text(before: bool, data: &str) -> bool {
+    // Enter, Ctrl+C and Ctrl+U empty it.
+    let emptied = data.rfind(['\r', '\u{3}', '\u{15}']);
+    let (before, rest) = emptied.map_or((before, data), |at| (false, &data[at + 1..]));
+    let pasted = rest.starts_with("\x1b[200~");
+    // Other sequences are keys such as arrows, and reports about the mouse.
+    before || pasted || (!rest.starts_with('\x1b') && rest.chars().any(|c| !c.is_control()))
+}
+
 /// Ends programs and waits for that.
 fn end(programs: &[Program]) {
     programs.iter().for_each(Program::hang_up);
@@ -1365,7 +1433,7 @@ fn end(programs: &[Program]) {
 }
 
 /// The repository that a directory is in, or the directory itself.
-fn project_of(directory: &Path) -> PathBuf {
+pub fn project_of(directory: &Path) -> PathBuf {
     let repository = directory.ancestors().find(|path| path.join(".git").exists());
     repository.unwrap_or(directory).to_owned()
 }
@@ -1441,6 +1509,15 @@ fn clean_title(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knows_when_the_user_is_typing() {
+        assert!(leaves_text(false, "a") && leaves_text(true, "\x1b[A"));
+        assert!(leaves_text(false, "\x1b[200~pasted\x1b[201~"));
+        assert!(leaves_text(true, "done\rnext"));
+        assert!(!leaves_text(true, "\r") && !leaves_text(true, "x\u{3}"));
+        assert!(!leaves_text(false, "\x1b[A") && !leaves_text(false, "\x1b[<0;1;1M"));
+    }
 
     #[test]
     fn titles_lose_their_animation() {

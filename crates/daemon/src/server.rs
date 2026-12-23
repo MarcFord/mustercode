@@ -327,8 +327,12 @@ fn handle(
     request: Request,
 ) -> Result<Response> {
     if let Some(caller) = caller {
-        // Agents will be able to prompt each other once messages are logged
-        // and chains are limited. Until then they may only look.
+        // Agents may prompt each other, but only by way of a message, which is
+        // written down and counted.
+        if let Request::Prompt { session, text } = request {
+            daemon.message(caller, session, &text)?;
+            return Ok(Response::Done);
+        }
         let own_report = matches!(&request, Request::Report { session, .. } if *session == caller);
         if !request.observes() && !own_report {
             bail!("programs inside a session may not control sessions");
@@ -482,6 +486,11 @@ fn handle(
         Request::Prompts { project, contains, limit } => {
             return Ok(Response::Prompts(daemon.prompts(project.as_deref(), &contains, limit)));
         }
+        Request::Messages { project, limit } => {
+            return Ok(Response::Messages(daemon.messages(&project, limit)));
+        }
+        Request::Release { message, send } => daemon.release(message, send)?,
+        Request::SetChainLimit { project, limit } => daemon.set_chain_limit(&project, limit)?,
         Request::Restart { session } => daemon.restart(session)?,
         Request::Close { session } => daemon.close(session)?,
         // The client sees the connection close once everything has ended.

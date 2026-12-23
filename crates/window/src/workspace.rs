@@ -19,16 +19,18 @@ use gpui_kit::{
     *,
 };
 use mustercode_protocol::{
-    Against, Agent, Event, Kind, Leftover, Overview, Project, Request, Response, ServerMessage,
-    SessionId, SessionInfo, SessionSpec, State, TaskId, TaskInfo, TerminalSize, TopicId,
+    Against, Agent, CHAIN_LIMIT, Event, Kind, Leftover, Message, Overview, Project, Request,
+    Response, ServerMessage, SessionId, SessionInfo, SessionSpec, State, TaskId, TaskInfo,
+    TerminalSize, TopicId,
 };
 
 use crate::{
     commands::{COMMANDS, Command, Run, key_text},
     debug::{Debugger, Given},
     editor::{EditorEvent, FileEditor, Use},
+    inbox,
     link::{FromDaemon, Link, Messages},
-    model::{OverviewExt as _, is_agent, session_title, split_command, state_text},
+    model::{OverviewExt as _, clean, is_agent, session_title, split_command, state_text},
     page::{Page, PageEvent, Subject, Unsent},
     pane::{Pane, PaneEvent},
     picker::{Choice, Picker},
@@ -118,7 +120,7 @@ pub struct Workspace {
     pub overview: Rc<Overview>,
     pub picker: Option<Picker>,
     /// The chosen entry of the inbox.
-    pub marked: Option<SessionId>,
+    pub marked: Option<inbox::Entry>,
     pub inbox_focus: FocusHandle,
     /// Has the focus when nothing else does, so that keys keep working.
     focus: FocusHandle,
@@ -705,6 +707,12 @@ impl Workspace {
         let next = at.map_or(0, |at| (at + 1) % waiting.len());
         match waiting.get(next) {
             Some(id) => self.open_session(*id, window, cx),
+            // It is not about one agent, so it is only in the inbox.
+            None if !self.overview.held.is_empty() => {
+                if !self.inbox {
+                    self.show_inbox(window, cx);
+                }
+            }
             None => self.report("No agent needs you", cx),
         }
     }
@@ -975,6 +983,65 @@ impl Workspace {
         let title = format!("New tasks of {name} get a copy of these. Agents can read them");
         let choices = files.iter().map(choice).collect();
         let picker = Picker::new(title, "Choose a file to add or remove it", window, cx);
+        self.open_picker(picker.choices(choices), window, cx);
+    }
+
+    /// Lists messages between agents. Choosing one goes to who got it.
+    fn pick_message(&mut self, project: PathBuf, _: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.weak_entity();
+        let request = Request::Messages { project: project.clone(), limit: LISTED };
+        self.link.ask(request, move |answer, window, cx| {
+            let Response::Messages(messages) = answer else { return };
+            let _ = this.update(cx, |this, cx| {
+                if messages.is_empty() {
+                    return this.report("The agents have not told each other anything yet", cx);
+                }
+                let choice = |message: &Message| {
+                    let Message { sender, receiver, fate, depth, to, .. } = message;
+                    let (line, to) = (message.text.lines().next().unwrap_or_default(), *to);
+                    let what = format!("{sender} to {receiver} · {}, step {depth}", fate.label());
+                    Choice::new(clean(line), move |this: &mut Self, window, cx| {
+                        match this.overview.session(to).is_some() {
+                            true => this.open_session(to, window, cx),
+                            false => this.report("That agent was closed", cx),
+                        }
+                    })
+                    .detail(Some(clean(&what)))
+                };
+                let choices = messages.iter().map(choice).collect();
+                let title = format!(
+                    "What the agents of {} told each other",
+                    Project::at(project.clone()).name()
+                );
+                let picker = Picker::new(title, "Choose one to go to who got it", window, cx);
+                this.open_picker(picker.choices(choices), window, cx);
+            });
+        });
+    }
+
+    fn pick_chain_limit(&mut self, project: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let known = self.overview.projects.iter().find(|other| other.path == project);
+        let now = known.and_then(|known| known.chain_limit).unwrap_or(CHAIN_LIMIT);
+        let choice = |limit: u32| {
+            let project = project.clone();
+            let label = match limit {
+                0 => "Never".to_owned(),
+                1 => "Once after each prompt of yours".to_owned(),
+                _ => format!("{limit} times after each prompt of yours"),
+            };
+            Choice::new(label, move |this: &mut Self, _, _| {
+                let limit = Some(limit).filter(|limit| *limit != CHAIN_LIMIT);
+                this.link.send(Request::SetChainLimit { project: project.clone(), limit });
+            })
+            .detail((limit == now).then_some("now"))
+        };
+        let mut limits = vec![0, 1, 3, CHAIN_LIMIT, 10, 20, now];
+        limits.sort_unstable();
+        limits.dedup();
+        let name = Project::at(project.clone()).name();
+        let title = format!("The agents of {name} may prompt each other");
+        let picker = Picker::new(title, "At the limit, the inbox asks you", window, cx);
+        let choices = limits.into_iter().map(choice).collect();
         self.open_picker(picker.choices(choices), window, cx);
     }
 
@@ -1371,6 +1438,20 @@ impl Workspace {
                 match self.sure_project() {
                     Some(project) => self.pick_copies(project, window, cx),
                     None => self.pick_project(title, window, cx, Self::pick_copies),
+                }
+            }
+            Command::Messages => {
+                let title = "What the agents told each other";
+                match self.sure_project() {
+                    Some(project) => self.pick_message(project, window, cx),
+                    None => self.pick_project(title, window, cx, Self::pick_message),
+                }
+            }
+            Command::ChainLimit => {
+                let title = "Choose how often agents may prompt each other";
+                match self.sure_project() {
+                    Some(project) => self.pick_chain_limit(project, window, cx),
+                    None => self.pick_project(title, window, cx, Self::pick_chain_limit),
                 }
             }
             Command::RenameTask => {

@@ -53,6 +53,10 @@ impl Paths {
         self.state.join("prompts.jsonl")
     }
 
+    pub fn messages(&self) -> PathBuf {
+        self.state.join("messages.jsonl")
+    }
+
     pub fn sessions(&self) -> PathBuf {
         self.state.join("sessions.json")
     }

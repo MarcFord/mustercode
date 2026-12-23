@@ -294,9 +294,22 @@ Decided: agents may prompt each other freely within a project. Every message is
 logged and visible, and chain length is limited.
 
 - A chain starts with a user's prompt. Each agent-to-agent prompt adds one.
-- At the limit the chain stops and appears in the inbox. Default limit: 5
+- At the limit the chain stops and the message appears in the inbox. Default limit: 5
   (Proposed), configurable per project.
 - Agents cannot prompt agents in another project.
+- A message is written to `messages.jsonl` before it is sent. What looks like a
+  secret is removed there.
+- Each session knows how deep in a chain it is, also after a restart of the
+  daemon. A message makes the receiver one deeper than the sender, and a prompt
+  of the user makes it 0.
+- Only an agent can get a message. In a shell it would run as a command, past the
+  rules that its sender has to follow. It is also refused when we are not sure of
+  the receiver's state, when that waits for an answer, and when the user has
+  typed something there and not sent it.
+- A message says that it is from an agent and not from the user.
+- Not solved: an agent that acts without asking does what a more careful one
+  tells it. The daemon also knows the sender only by `MUSTERCODE_SESSION`, so a
+  program that removes this is taken for the user, as any program of the user is.
 
 ## Language servers
 
