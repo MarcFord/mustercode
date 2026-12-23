@@ -170,7 +170,8 @@ The owner's guiding principle. `AGENTS.md` has the rules that follow from it.
   with LZ4 once the terminal is quiet.
 - **Screens.** The library sets aside 1,000 rows whenever a terminal scrolls or
   grows. We replace its grid with one that has only the rows needed.
-- **Updates.** Clients get only the lines that changed, at most every 15 ms.
+- **Updates.** Clients get only the lines that changed, at most every 15 ms
+  while the user types or scrolls, and every 50 ms while they only watch.
 - **Freed memory** goes back to the system. On Linux we have to ask for that.
   We tried mimalloc: it used about ten times more memory and was no faster.
 - **Window.** It attaches only to the sessions it shows, and draws the sidebar
@@ -193,10 +194,11 @@ an i7-12700KF with an RTX 3060, at 1920x1080:
 | Memory of its own | 40 MB | 26 MB |
 | Start until the first drawing | 300 ms | 240 ms |
 | Processor time while nothing happens | None | None after the start |
-| Processor time for 80 lines a second | 2% of a core | 1% |
+| Processor time for 80 lines a second | 2% of a core | 2% |
 
-On a 4K screen the last one is 5 to 6%, with old and new builds alike, which is over
-the budget there. Everything else is the same after stage 5.
+The last one hardly depends on the size of the window: a frame costs about 1 ms,
+most of it for layout and for sending it to the graphics card. So what counts is
+how many frames are drawn.
 
 The graphics driver's libraries come on top: 87 MB in all, with shared memory
 counted in part. We cannot make those smaller.

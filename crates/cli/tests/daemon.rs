@@ -1131,3 +1131,38 @@ fn a_wiki_is_edited_like_files() {
     assert_eq!((now.pages.len(), now.edited.len()), (2, 0));
     assert_eq!(daemon.run_in(&project, &["wiki", "Setup"]), "do this");
 }
+
+/// Run it with `--ignored --nocapture`. It uses a Unix shell.
+#[test]
+#[ignore]
+fn speed_of_a_key_during_output() {
+    let daemon = Daemon::new();
+    daemon.run(&["new", "--detach", "--", shell()]);
+    let stream = connect(&daemon.path().join("daemon.sock")).unwrap();
+    let mut output = &stream;
+    let hello = Request::Hello { protocol: PROTOCOL, session: None };
+    for (id, request) in [(1, hello), (2, Request::Attach { session: 1 })] {
+        send(&mut output, &Call { id, request }).unwrap();
+    }
+    daemon.run(&["send", "1", "while :; do echo output; sleep 0.01; done\r"]);
+    let mut input = std::io::BufReader::new(&stream);
+    let mut times = Vec::new();
+    for key in 'A'..='T' {
+        // Long enough for updates to be rare again.
+        let quiet = Instant::now();
+        while quiet.elapsed() < Duration::from_millis(700) {
+            receive::<ServerMessage>(&mut input).unwrap();
+        }
+        let start = Instant::now();
+        let request = Request::Input { session: 1, data: key.to_string() };
+        send(&mut output, &Call { id: 3, request }).unwrap();
+        while !format!("{:?}", receive::<ServerMessage>(&mut input).unwrap()).contains(key) {}
+        times.push(start.elapsed());
+    }
+    times.sort();
+    println!(
+        "a key shows after {:?}, at worst {:?}",
+        times[times.len() / 2],
+        times[times.len() - 1]
+    );
+}

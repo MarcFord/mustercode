@@ -8,7 +8,7 @@ use std::{
         Arc, Condvar, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result, bail};
@@ -25,6 +25,11 @@ use crate::{
 
 /// The least time between two updates of what a client shows.
 const FRAME: Duration = Duration::from_millis(15);
+/// The same while the user only watches. Each update makes a window draw, which
+/// costs about the same however little changed.
+const WATCHED_FRAME: Duration = Duration::from_millis(50);
+/// How long after a key or a scroll updates come at full speed.
+const ACTIVE: Duration = Duration::from_millis(500);
 /// A client that asks this much without reading the answers is broken.
 const MAX_REPLIES: usize = 1000;
 
@@ -99,6 +104,8 @@ struct Pending {
     overview_changed: bool,
     /// The session that the user has in front of them.
     looking: Option<SessionId>,
+    /// When the user last did something that changes what a session shows.
+    acted: Option<Instant>,
     attached: BTreeMap<SessionId, Attachment>,
     /// Only the newest ones of each file.
     problems: BTreeMap<(TaskId, String), Value>,
@@ -157,6 +164,18 @@ impl Client {
             waiting = pending.replies.len();
         });
         waiting
+    }
+
+    /// Waits after an update, so that the next one holds more. Ends early for an
+    /// answer, and when the user does something.
+    fn rest(&self) {
+        std::thread::sleep(FRAME);
+        let watched = |pending: &mut Pending| {
+            let active = pending.acted.is_some_and(|acted| acted.elapsed() < ACTIVE);
+            !pending.closed && pending.replies.is_empty() && !active
+        };
+        let more = WATCHED_FRAME - FRAME;
+        drop(self.wake.wait_timeout_while(lock(&self.pending), more, watched));
     }
 
     /// Waits until there is something to send. `None` once the client is gone.
@@ -244,7 +263,7 @@ fn write(daemon: &Daemon, client: &Client, stream: &Stream) -> Result<()> {
         }
         output.flush()?;
         if limit {
-            std::thread::sleep(FRAME);
+            client.rest();
         }
     }
     Ok(())
@@ -255,6 +274,12 @@ fn read(daemon: &Arc<Daemon>, client: &Arc<Client>, stream: &Stream) -> Result<(
     let mut greeted = false;
     let mut caller = None;
     while let Some(Call { id, request }) = receive(&mut input)? {
+        if matches!(
+            request,
+            Request::Input { .. } | Request::Scroll { .. } | Request::Resize { .. }
+        ) {
+            client.update(|pending| pending.acted = Some(Instant::now()));
+        }
         let result = match &request {
             Request::Hello { protocol, session } => {
                 greeted = *protocol == PROTOCOL;
@@ -463,4 +488,30 @@ fn handle(
         Request::Shutdown => stop(daemon),
     }
     Ok(Response::Done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rests(client: &Client) -> Duration {
+        let start = Instant::now();
+        client.rest();
+        start.elapsed()
+    }
+
+    #[test]
+    fn updates_are_rarer_while_the_user_only_watches() {
+        let client = Client::default();
+        assert!(rests(&client) >= WATCHED_FRAME - Duration::from_millis(1));
+        client.update(|pending| pending.acted = Some(Instant::now()));
+        assert!(rests(&client) < WATCHED_FRAME);
+    }
+
+    #[test]
+    fn an_answer_does_not_wait_for_the_next_update() {
+        let client = Client::default();
+        client.reply(1, Ok(Response::Done));
+        assert!(rests(&client) < WATCHED_FRAME);
+    }
 }
