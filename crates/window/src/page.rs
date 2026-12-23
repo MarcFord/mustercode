@@ -24,8 +24,8 @@ use gpui_kit::{
     *,
 };
 use mustercode_protocol::{
-    Check, CheckState, Checks, Discussion, Merge, Place, Post, Proposal, Request, Response,
-    Standing, TaskId, Thread, TopicChange, TopicId, TopicKind,
+    Check, CheckState, Checks, Discussion, Merge, Place, Post, Project, Proposal, Request,
+    Response, Standing, TaskId, Thread, TopicChange, TopicId, TopicKind,
 };
 
 use crate::{
@@ -586,7 +586,11 @@ impl Page {
             .gap_1()
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(div().flex_1().min_w(px(80.)).px_2().text_sm().truncate().child(self.name()))
+            .child(div().flex_1().min_w(px(80.)).px_2().text_sm().truncate().child(format!(
+                "{} · {}",
+                self.name(),
+                Project { path: self.project.clone() }.name()
+            )))
             .children(buttons)
             .child(button("close-page", "✕", Command::CloseSide).ghost())
     }

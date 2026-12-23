@@ -138,18 +138,47 @@ impl Program<'_> {
             let host = self.host;
             return anyhow::anyhow!("sign in first: run `{program} auth login --hostname {host}`");
         }
-        // GitLab's reasons are only in the answer.
+        // The error itself has at most the name of the problem.
         let answer: Value = serde_json::from_slice(&answer.output).unwrap_or_default();
-        let reason = answer.get("message").or(answer.get("error")).map(|reason| match reason {
-            Value::String(reason) => reason.clone(),
-            other => other.to_string(),
-        });
+        let reason = reason(&answer);
         let lines = error
             .lines()
             .map(|line| line.trim_start_matches("gh: ").trim_start_matches("glab: ").to_owned());
         let reason = reason.or(lines.into_iter().find(|line| !line.trim().is_empty()));
         anyhow::anyhow!("{}", reason.unwrap_or_else(|| format!("{program} failed")))
     }
+}
+
+/// Why a server refused something, from its answer. GitHub has the reasons next
+/// to the message, and GitLab in it.
+fn reason(answer: &Value) -> Option<String> {
+    fn words(value: &Value) -> String {
+        match value {
+            Value::String(text) => text.clone(),
+            Value::Array(all) => all.iter().map(words).collect::<Vec<_>>().join(", "),
+            Value::Object(all) => {
+                let field = |name| all.get(name).and_then(Value::as_str);
+                match (field("message"), field("field"), field("code")) {
+                    (Some(message), ..) => message.to_owned(),
+                    (None, Some(field), Some(code)) => format!("{field}: {code}"),
+                    _ => {
+                        let pair = |(name, value): (&String, &Value)| match name.as_str() {
+                            "base" => words(value),
+                            _ => format!("{name}: {}", words(value)),
+                        };
+                        all.iter().map(pair).collect::<Vec<_>>().join(", ")
+                    }
+                }
+            }
+            other => other.to_string(),
+        }
+    }
+    let message = words(answer.get("message").or(answer.get("error"))?);
+    let more = answer.get("errors").map(words).filter(|more| !more.is_empty());
+    Some(match more {
+        Some(more) => format!("{message}: {more}"),
+        None => message,
+    })
 }
 
 impl Ask for Program<'_> {
@@ -423,6 +452,22 @@ mod tests {
 
     pub fn forge(kind: ForgeKind) -> Forge {
         Forge { kind, host: "h".into(), path: "a/b".into() }
+    }
+
+    #[test]
+    fn a_refusal_has_its_reason() {
+        let says = |answer: &str| reason(&serde_json::from_str(answer).unwrap());
+        let own = r#"{"message":"Unprocessable Entity","errors":["Not your own"],"status":"422"}"#;
+        assert_eq!(says(own).unwrap(), "Unprocessable Entity: Not your own");
+        let fields = r#"{"message":"Validation Failed","errors":[
+            {"resource":"Issue","code":"missing_field","field":"title"},
+            {"code":"custom","message":"No commits between a and b"}]}"#;
+        let reasons = "Validation Failed: title: missing_field, No commits between a and b";
+        assert_eq!(says(fields).unwrap(), reasons);
+        assert_eq!(says(r#"{"message":{"base":["It is closed"]}}"#).unwrap(), "It is closed");
+        assert_eq!(says(r#"{"message":["One","Two"]}"#).unwrap(), "One, Two");
+        assert_eq!(says(r#"{"error":"title is missing"}"#).unwrap(), "title is missing");
+        assert_eq!(says("[]"), None);
     }
 
     #[test]

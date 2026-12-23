@@ -771,6 +771,8 @@ fn a_project_without_tasks_can_show_its_pipeline(cx: &mut TestAppContext) {
     empty.sessions.clear();
     let test = Test::new(empty, cx);
     test.run(Command::Pipeline, cx);
+    // There are two projects, and nothing says which one is meant.
+    test.press("enter", cx);
     let Response::Discussion(found) = discussion(TopicId::merge(1)) else { unreachable!() };
     let checks = found.merge.unwrap().checks;
     test.answer(|r| matches!(r, Request::Checks { .. }), Response::Checks(checks), cx);
@@ -780,6 +782,27 @@ fn a_project_without_tasks_can_show_its_pipeline(cx: &mut TestAppContext) {
     test.press("up", cx);
     test.run(Command::CloseSide, cx);
     assert!(cx.read(|cx| test.workspace.read(cx).page.is_none()));
+}
+
+#[gpui_kit::test]
+fn a_new_issue_never_goes_to_a_guessed_project(cx: &mut TestAppContext) {
+    let mut empty = three();
+    empty.tasks.clear();
+    empty.sessions.clear();
+    let test = Test::new(empty, cx);
+    test.run(Command::NewIssue, cx);
+    assert!(cx.read(|cx| test.workspace.read(cx).page.is_none()));
+    test.press("down", cx);
+    test.press("enter", cx);
+    test.type_text("It breaks", cx);
+    test.press(SEND, cx);
+    let title = "It breaks".into();
+    let new = Request::NewIssue { project: "/a".into(), title, text: String::new() };
+    test.answer(|request| *request == new, Response::Topic(TopicId::issue(9)), cx);
+    // Now it is clear which project is meant.
+    test.asked();
+    test.run(Command::Pull, cx);
+    assert!(test.asked().contains(&Request::Pull { project: "/a".into() }));
 }
 
 #[gpui_kit::test]

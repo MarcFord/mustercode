@@ -259,6 +259,11 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
+/// What the palette calls a command.
+pub fn label(command: Command) -> &'static str {
+    COMMANDS.iter().find(|entry| entry.0 == command).map_or("", |entry| entry.1)
+}
+
 /// How to show a command's keys, such as "Ctrl+Shift+P".
 pub fn key_text(command: Command) -> Option<String> {
     let entry = COMMANDS.iter().find(|entry| entry.0 == command)?;

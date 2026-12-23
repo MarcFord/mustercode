@@ -8,8 +8,9 @@ decisions and marks which are still proposed.
 
 Stage 0 is done. `spikes/stage0` is a throwaway prototype, not the product: read
 its README for lessons, but do not build on its code.
-Stages 1 (the daemon and command line tool), 2 (the window) and 3 (tasks and
-review) are done and in `crates`. Stage 4, GitHub and GitLab, is being built. `docs/platforms.md` lists what each system lacks.
+Stages 1 (the daemon and command line tool), 2 (the window), 3 (tasks and
+review) and 4 (GitHub and GitLab) are done and in `crates`.
+`docs/platforms.md` lists what each system lacks.
 
 ## Commands
 

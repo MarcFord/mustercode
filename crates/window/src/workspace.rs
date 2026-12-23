@@ -712,6 +712,17 @@ impl Workspace {
         task.map(|task| task.project.clone()).or_else(first)
     }
 
+    /// The project that the user means without a doubt: that of what is shown,
+    /// or the only one.
+    pub fn sure_project(&self) -> Option<PathBuf> {
+        match (&self.loose_side, self.overview.projects.as_slice()) {
+            _ if self.task.is_some() => self.project(),
+            (Side::Page(project, _), _) => Some(project.clone()),
+            (_, [only]) => Some(only.path.clone()),
+            _ => None,
+        }
+    }
+
     /// Choices of what to start. An empty command is the user's shell.
     pub fn agent_choices(
         &self,

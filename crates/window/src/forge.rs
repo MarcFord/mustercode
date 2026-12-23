@@ -9,7 +9,7 @@ use mustercode_protocol::{
 };
 
 use crate::{
-    commands::Command,
+    commands::{Command, label},
     model::{OverviewExt as _, is_agent, session_title, state_text},
     page::{Subject, page_name, resolve_change, thread_label},
     picker::{Choice, Picker},
@@ -454,8 +454,7 @@ impl Workspace {
 
     // The wiki
 
-    fn pick_wiki(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(project) = self.project() else { return };
+    fn pick_wiki(&mut self, project: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let title = format!("Wiki of {}", Project { path: project.clone() }.name());
         let picker = Picker::new(title.clone(), "Loading…", window, cx);
         self.open_picker(picker, window, cx);
@@ -479,8 +478,7 @@ impl Workspace {
         });
     }
 
-    fn publish_wiki(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(project) = self.project() else { return };
+    fn publish_wiki(&mut self, project: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let name = Project { path: project.clone() }.name();
         let title = format!("Put your changes on the wiki of {name}?");
         let request = Request::PublishWiki { project };
@@ -494,19 +492,50 @@ impl Workspace {
         }
     }
 
+    /// Does what a command about a whole project asks for.
+    fn run_in(
+        &mut self,
+        project: PathBuf,
+        command: Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            Command::Issues => {
+                self.pick_topics(project, TopicKind::Issue, Search::default(), window, cx);
+            }
+            Command::MergeRequests => {
+                self.pick_topics(project, TopicKind::Merge, Search::default(), window, cx);
+            }
+            Command::NewIssue => self.open_page(project, Subject::NewIssue, window, cx),
+            Command::Pull => {
+                self.link.send(Request::Pull { project });
+            }
+            Command::Pipeline => self.open_page(project, Subject::Pipeline, window, cx),
+            Command::Wiki => self.pick_wiki(project, window, cx),
+            Command::PublishWiki => self.publish_wiki(project, window, cx),
+            _ => {}
+        }
+    }
+
     /// Does what a command of this module asks for.
     pub fn run_forge(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
-        let project = self.project();
         match command {
-            Command::Issues | Command::MergeRequests => {
-                let Some(project) = project else { return };
-                let issues = command == Command::Issues;
-                let kind = if issues { TopicKind::Issue } else { TopicKind::Merge };
-                self.pick_topics(project, kind, Search::default(), window, cx);
-            }
-            Command::NewIssue => {
-                let Some(project) = project else { return };
-                self.open_page(project, Subject::NewIssue, window, cx);
+            Command::Issues
+            | Command::MergeRequests
+            | Command::NewIssue
+            | Command::Pull
+            | Command::Pipeline
+            | Command::Wiki
+            | Command::PublishWiki => {
+                if let Some(project) = self.sure_project() {
+                    self.run_in(project, command, window, cx);
+                } else if !self.overview.projects.is_empty() {
+                    // A guess could write to the wrong one, which may be public.
+                    self.pick_project(label(command), window, cx, move |this, project, w, cx| {
+                        this.run_in(project, command, w, cx);
+                    });
+                }
             }
             Command::TaskIssue => {
                 let Some(task) = self.current_task() else { return };
@@ -518,18 +547,7 @@ impl Workspace {
             }
             Command::TaskMerge => self.task_merge(window, cx),
             Command::Push => self.push(window, cx),
-            Command::Pull => {
-                if let Some(project) = project {
-                    self.link.send(Request::Pull { project });
-                }
-            }
-            Command::Pipeline => {
-                let Some(project) = project else { return };
-                self.open_page(project, Subject::Pipeline, window, cx);
-            }
             Command::SendReview => self.send_review(window, cx),
-            Command::Wiki => self.pick_wiki(window, cx),
-            Command::PublishWiki => self.publish_wiki(window, cx),
             Command::EditWiki => self.edit_wiki(window, cx),
             Command::StartTopic => self.start_topic(window, cx),
             Command::MergeTopic => self.merge_topic(window, cx),
@@ -630,7 +648,10 @@ fn wiki_choices(wiki: &Wiki, project: &Path, query: &str) -> Vec<Choice> {
     let mut choices: Vec<_> = wiki.pages.iter().filter(fits).map(choice).collect();
     if !wiki.edited.is_empty() && query.is_empty() {
         let label = format!("Publish {}", count(wiki.edited.len(), "edited page"));
-        choices.push(Choice::new(label, |this, window, cx| this.publish_wiki(window, cx)));
+        let project = project.to_owned();
+        choices.push(Choice::new(label, move |this, window, cx| {
+            this.publish_wiki(project.clone(), window, cx);
+        }));
     }
     // One part of a path, whatever the user types.
     let name: String = query.trim().chars().filter(|c| !r#"/\:*?"<>|"#.contains(*c)).collect();
