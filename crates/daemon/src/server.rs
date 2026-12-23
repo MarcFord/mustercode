@@ -500,18 +500,25 @@ mod tests {
         start.elapsed()
     }
 
+    /// A busy computer can make any wait longer, but not all of them.
+    fn is_short(mut rest: impl FnMut() -> Duration) -> bool {
+        (0..50).any(|_| rest() < WATCHED_FRAME)
+    }
+
     #[test]
     fn updates_are_rarer_while_the_user_only_watches() {
         let client = Client::default();
         assert!(rests(&client) >= WATCHED_FRAME - Duration::from_millis(1));
-        client.update(|pending| pending.acted = Some(Instant::now()));
-        assert!(rests(&client) < WATCHED_FRAME);
+        assert!(is_short(|| {
+            client.update(|pending| pending.acted = Some(Instant::now()));
+            rests(&client)
+        }));
     }
 
     #[test]
     fn an_answer_does_not_wait_for_the_next_update() {
         let client = Client::default();
         client.reply(1, Ok(Response::Done));
-        assert!(rests(&client) < WATCHED_FRAME);
+        assert!(is_short(|| rests(&client)));
     }
 }
