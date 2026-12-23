@@ -22,6 +22,10 @@ Platform code is in `crates/daemon/src/platform` and `crates/protocol/src/system
   only in CI, and Windows has limits on the length of paths.
 - **All: publish a wiki for real.** Issues and merge requests were tried on GitHub
   and GitLab, on Linux. Wikis were only tested against a stand-in.
+- **Windows: js-debug listens on a local port.** Another user of the computer
+  could connect to it while a program is being debugged. A named pipe would be better.
+- **macOS and Windows: use debuggers by hand.** Delve, debugpy and js-debug were
+  tried on Linux. CI only uses a stand-in.
 - **macOS and Windows: use language servers by hand.** On Linux, gopls, pyright
   and typescript-language-server were tried. On Windows, npm installs servers as
   `.cmd` files, which has not been tried.

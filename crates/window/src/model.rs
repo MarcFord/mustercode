@@ -179,8 +179,10 @@ pub mod tests {
             review: Default::default(),
             issue: None,
             merge: None,
+            breakpoints: Default::default(),
         };
         Overview {
+            debugging: vec![],
             projects: vec![Project::at("/b"), Project::at("/a")],
             tasks: tasks.into_iter().map(task).collect(),
             sessions,

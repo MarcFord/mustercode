@@ -11,17 +11,18 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         diff::DiffFile,
         h_flex,
-        input::{Editor, EditorState, InputEvent, Position, Rope},
+        input::{Editor, EditorState, InputEditsEvent, InputEvent, Position, Rope, RopeExt as _},
         v_flex,
     },
     *,
 };
 
 use lsp_types::{Diagnostic, DiagnosticSeverity, TextEdit, WorkspaceEdit};
-use mustercode_protocol::{Help, Request, Response, TaskId, uri_file};
+use mustercode_protocol::{Help, Request, Response, TaskId, TaskInfo, uri_file};
 
 use crate::{
     commands::{Command, Run},
+    debug::{Marks, Shown},
     language::{Actions, Document, Provider, apply, from_server, to_server},
     link::Link,
     settings::TerminalFont,
@@ -53,6 +54,7 @@ pub struct FileEditor {
     pub name: String,
     pub path: PathBuf,
     link: Rc<Link>,
+    marks: Rc<RefCell<Marks>>,
     what_for: Use,
     help: Option<Help>,
     document: Option<Rc<Document>>,
@@ -107,10 +109,15 @@ impl FileEditor {
             state.set_value(saved.clone(), window, cx);
             state
         });
+        let marks = Rc::<RefCell<Marks>>::default();
+        state.update(cx, |state, cx| {
+            state.create_line_decorations_collection(Rc::new(Shown(marks.clone())), cx);
+        });
         let editor = cx.new(|cx| Self {
             name,
             path,
             link,
+            marks,
             what_for,
             help: None,
             document: None,
@@ -118,9 +125,7 @@ impl FileEditor {
             saved,
             saving: None,
             problem: None,
-            // The lists that the editor opens are drawn with this view.
             _events: [
-                cx.observe(&state, |_, _, cx| cx.notify()),
                 cx.subscribe(&state, |this: &mut Self, _, event, cx| match event {
                     InputEvent::Change => {
                         if let Some(document) = &this.document {
@@ -130,6 +135,21 @@ impl FileEditor {
                     }
                     InputEvent::Blur => this.save(cx),
                     _ => {}
+                }),
+                cx.subscribe(&state, |this: &mut Self, _, event: &InputEditsEvent, _| {
+                    let before = this.marks.borrow().breakpoints.clone();
+                    for (edit, text) in event.edits() {
+                        // All of it was replaced, so no line is known to have moved.
+                        if edit.start_byte == 0 && edit.new_end_byte == text.len() {
+                            continue;
+                        }
+                        let (start, old) = (edit.start_position, edit.old_end_position);
+                        let new = edit.new_end_position.row;
+                        this.marks.borrow_mut().moved(start.row, old.row, new);
+                    }
+                    if this.marks.borrow().breakpoints != before {
+                        this.send_breakpoints();
+                    }
                 }),
             ],
             state,
@@ -184,6 +204,60 @@ impl FileEditor {
     pub fn at_cursor(&self, cx: &App) -> Option<(Rc<Document>, Rope, usize)> {
         let state = self.state.read(cx);
         Some((self.document.clone()?, state.text().clone(), state.cursor()))
+    }
+
+    /// The task's breakpoints, and where its program stands still.
+    pub fn mark(
+        &mut self,
+        task: Option<&TaskInfo>,
+        place: Option<(PathBuf, Position)>,
+        cx: &mut Context<Self>,
+    ) {
+        let real = |path: &PathBuf| path.canonicalize().unwrap_or_else(|_| path.clone());
+        let here = place.filter(|(file, _)| real(file) == real(&self.path));
+        let lines = task
+            .filter(|task| self.what_for == Use::Task(task.id))
+            .and_then(|task| task.breakpoints.get(&self.name));
+        let rows = lines.into_iter().flatten().map(|line| line.saturating_sub(1) as usize);
+        let marks =
+            Marks { breakpoints: rows.collect(), stopped: here.map(|(_, at)| at.line as usize) };
+        if *self.marks.borrow() != marks {
+            *self.marks.borrow_mut() = marks;
+            self.state.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    /// At a row from 0, or where the cursor is.
+    pub fn toggle_breakpoint(&mut self, row: Option<usize>, cx: &mut Context<Self>) {
+        let row = row.unwrap_or_else(|| self.place(cx).line as usize);
+        {
+            let points = &mut self.marks.borrow_mut().breakpoints;
+            match points.iter().position(|other| *other == row) {
+                Some(at) => drop(points.remove(at)),
+                None => points.push(row),
+            }
+        }
+        self.send_breakpoints();
+        self.state.update(cx, |_, cx| cx.notify());
+    }
+
+    fn send_breakpoints(&self) {
+        let Use::Task(task) = self.what_for else { return };
+        let lines = self.marks.borrow().breakpoints.iter().map(|row| *row as u32 + 1).collect();
+        self.link.quiet(Request::SetBreakpoints { task, path: self.name.clone(), lines });
+    }
+
+    /// The row whose number is there.
+    fn row_at(&self, position: Point<Pixels>, cx: &App) -> Option<usize> {
+        let state = self.state.read(cx);
+        let bounds = state.text_bounds()?;
+        let numbers = bounds.left()..bounds.left() + state.line_number_width();
+        if !numbers.contains(&position.x) || !(bounds.top()..bounds.bottom()).contains(&position.y)
+        {
+            return None;
+        }
+        let (offset, _) = state.index_for_mouse_position(position);
+        Some(state.text().offset_to_point(offset).row)
     }
 
     // The language server
@@ -486,14 +560,27 @@ impl Render for FileEditor {
             )
             .children(self.problem(cx))
             .child(
-                div().flex_1().min_h_0().child(
-                    Editor::new(&self.state)
-                        .readonly(self.what_for == Use::Reading)
-                        .h(relative(1.))
-                        .bordered(false)
-                        .font_family(family)
-                        .text_size(size),
-                ),
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                        let left = event.button == MouseButton::Left;
+                        if left
+                            && let Use::Task(_) = this.what_for
+                            && let Some(row) = this.row_at(event.position, cx)
+                        {
+                            this.toggle_breakpoint(Some(row), cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(
+                        Editor::new(&self.state)
+                            .readonly(self.what_for == Use::Reading)
+                            .h(relative(1.))
+                            .bordered(false)
+                            .font_family(family)
+                            .text_size(size),
+                    ),
             )
     }
 }

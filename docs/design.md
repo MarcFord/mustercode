@@ -304,6 +304,21 @@ logged and visible, and chain length is limited.
 - A change to several files asks first. The review shows it like any other.
 - Actions that would make the server run a command are not offered.
 
+## Debugging
+
+- The daemon runs the debugger and the program, over the Debug Adapter Protocol.
+  Both go on when the window closes. A task has at most one.
+- Breakpoints belong to the task and are kept with it.
+- Delve connects to us, debugpy uses its own input and output, and js-debug gets a
+  private socket. On Windows js-debug has to listen on a local port, which
+  another user of the same computer could reach.
+- What the program writes is kept up to 256 KB, and sent only as fast as a window
+  reads it.
+- When the program stops, its place opens next to the agent. The focus stays with
+  the agent if the user is writing there.
+- Not yet: `launch.json`, attaching to a program that runs, Rust and C, conditions
+  on breakpoints, and a sign for breakpoints that the debugger cannot use.
+
 ## Stages
 
 0. **Prove it.** On Hyprland: a GPUI Kit window with a terminal, an editor and a

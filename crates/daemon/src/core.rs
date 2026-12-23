@@ -24,6 +24,7 @@ use serde_json::Value;
 use crate::{
     acp::{Acp, AcpEvent},
     agents::{self, Restore},
+    debug::{self, Debuggers},
     detect::{Detector, Reading},
     environment::{Environment, UserEnvironment},
     git::{Git, slug},
@@ -65,6 +66,7 @@ pub struct Daemon {
     look: Signal,
     pub watched: Watched,
     pub languages: Arc<Languages>,
+    pub debuggers: Debuggers,
     /// Held while a copy of a wiki changes.
     pub wikis: Mutex<()>,
     stopping: AtomicBool,
@@ -281,6 +283,7 @@ impl Daemon {
             look: Signal::default(),
             watched: Watched::default(),
             languages: Arc::default(),
+            debuggers: Debuggers::default(),
             wikis: Mutex::default(),
             stopping: AtomicBool::new(false),
         }))
@@ -319,6 +322,7 @@ impl Daemon {
             projects: sessions.projects.clone(),
             tasks: sessions.tasks.values().cloned().collect(),
             sessions: sessions.all.iter().map(|(id, session)| session.info(*id)).collect(),
+            debugging: self.debuggers.all(),
         }
     }
 
@@ -480,6 +484,7 @@ impl Daemon {
             project: project.clone(),
             issue: None,
             merge: None,
+            breakpoints: BTreeMap::new(),
         };
         let mut sessions = lock(&self.sessions);
         sessions.open_project(project);
@@ -503,6 +508,7 @@ impl Daemon {
             project: project.clone(),
             issue,
             merge,
+            breakpoints: BTreeMap::new(),
         };
         sessions.open_project(project);
         sessions.tasks.insert(id, task);
@@ -960,6 +966,7 @@ impl Daemon {
     fn forget(&self, id: SessionId) -> Result<Option<Program>> {
         let session = lock(&self.sessions).remove(id);
         let session = session.with_context(|| format!("no session {id}"))?;
+        self.debuggers.keep(|task| self.task(task).is_ok());
         self.save();
         self.publish();
         Ok(session.program.filter(|_| session.ended.is_none()))
@@ -1003,6 +1010,7 @@ impl Daemon {
         for session in sessions {
             programs.extend(self.forget(session)?);
         }
+        self.debuggers.forget(id);
         if task.worktree.is_none() {
             // Nothing has to wait until they have ended.
             std::thread::spawn(move || end(&programs));
@@ -1106,6 +1114,43 @@ impl Daemon {
         self.languages.ask(&folder, &file, method, params)
     }
 
+    pub fn set_breakpoints(&self, id: TaskId, path: &str, mut lines: Vec<u32>) -> Result<()> {
+        let (_, file) = self.file_of(id, path)?;
+        lines.sort_unstable();
+        lines.dedup();
+        self.debuggers.set_breakpoints(id, &file, lines.clone());
+        self.change_task(id, |task| {
+            task.breakpoints.remove(path);
+            if !lines.is_empty() {
+                task.breakpoints.insert(path.to_owned(), lines);
+            }
+        })
+    }
+
+    pub fn debug(self: &Arc<Self>, id: TaskId, path: String, arguments: Vec<String>) -> Result<()> {
+        let (folder, file) = self.file_of(id, &path)?;
+        let lines = self.task(id)?.breakpoints;
+        let breakpoints = lines.into_iter().map(|(path, lines)| (folder.join(path), lines));
+        let launch = debug::Launch {
+            task: id,
+            path,
+            breakpoints: breakpoints.collect(),
+            folder,
+            file,
+            arguments,
+            chosen: &self.settings.debuggers,
+            environment: self.environment(),
+            scratch: self.paths.state.join("debug").join(id.to_string()),
+        };
+        let this = Arc::downgrade(self);
+        let changed = move || {
+            if let Some(this) = this.upgrade() {
+                this.clients.overview_changed();
+            }
+        };
+        self.debuggers.start(&launch, Arc::new(changed))
+    }
+
     pub fn open_project(&self, path: &Path) -> Result<()> {
         if !path.is_absolute() || !path.is_dir() {
             bail!("{} is not a directory", path.display());
@@ -1176,6 +1221,7 @@ impl Daemon {
         }
         self.save();
         self.languages.end_all();
+        self.debuggers.end_all();
         let programs: Vec<Program> = {
             let sessions = lock(&self.sessions);
             let live = sessions.all.values().filter(|session| session.ended.is_none());
@@ -1230,6 +1276,7 @@ impl Sessions {
             review: Review::default(),
             issue: None,
             merge: None,
+            breakpoints: BTreeMap::new(),
         };
         self.tasks.insert(id, task);
         id

@@ -641,7 +641,7 @@ fn greeting(folder: &Path) -> Value {
 }
 
 /// Its own thread, so that a server that does not read holds up nobody.
-fn write(mut to: impl Write, messages: &Receiver<Value>) {
+pub fn write(mut to: impl Write, messages: &Receiver<Value>) {
     for message in messages {
         let text = message.to_string();
         let sent = write!(to, "Content-Length: {}\r\n\r\n{text}", text.len());
@@ -653,7 +653,7 @@ fn write(mut to: impl Write, messages: &Receiver<Value>) {
 }
 
 /// `None` at the end.
-fn receive(from: &mut impl BufRead) -> Result<Option<Value>> {
+pub fn receive(from: &mut impl BufRead) -> Result<Option<Value>> {
     let mut length = None;
     loop {
         let mut line = String::new();

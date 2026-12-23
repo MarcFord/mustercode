@@ -9,9 +9,9 @@ use std::{
 };
 
 use mustercode_protocol::{
-    About, Against, Call, Changes, CheckState, Comment, Content, DIR_VARIABLE, DocumentEdit, Event,
-    Help, Leftover, Overview, PROTOCOL, Request, Response, Review, SESSION_VARIABLE, ServerMessage,
-    SessionInfo, Standing, State, connect, receive, send,
+    About, Against, Call, Changes, CheckState, Comment, Content, DIR_VARIABLE, DebugState,
+    DebugStep, DocumentEdit, Event, Help, Leftover, Overview, PROTOCOL, Request, Response, Review,
+    SESSION_VARIABLE, ServerMessage, SessionInfo, Standing, State, connect, receive, send,
 };
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -716,6 +716,53 @@ fn a_language_server_knows_what_the_window_has_open() {
             }
         }
     });
+}
+
+#[test]
+fn a_debugger_stops_where_the_user_wants() {
+    let daemon = Daemon::new();
+    let project = daemon.repository();
+    std::fs::write(project.join("a.py"), "1\n2\n3\n").unwrap();
+    let debugger = daemon.fake("bugs");
+    let settings = std::fs::read_to_string(daemon.path().join("config.toml")).unwrap();
+    let settings = format!("{settings}\n[debuggers]\npy = ['{debugger}', 'dap']\n");
+    std::fs::write(daemon.path().join("config.toml"), settings).unwrap();
+    daemon.run(&["new", "--cwd", project.to_str().unwrap(), "--", shell()]);
+    let mut client = daemon.client();
+    let path = || String::from("a.py");
+    let lines = vec![3, 1, 3];
+    daemon.ask(&mut client, Request::SetBreakpoints { task: 1, path: path(), lines });
+    assert_eq!(daemon.overview().tasks[0].breakpoints[&path()], [1, 3]);
+
+    let arguments = vec!["one two".into()];
+    daemon.ask(&mut client, Request::Debug { task: 1, path: path(), arguments });
+    let stops = |line: u32| {
+        daemon.until("the program to stop", || match daemon.overview().debugging.pop()?.state {
+            DebugState::Stopped { frames, .. } if frames[0].line == line => frames[0].file.clone(),
+            _ => None,
+        })
+    };
+    assert!(stops(1).ends_with("a.py"));
+    let step = |step| Request::DebugStep { task: 1, step };
+    daemon.ask(&mut client, step(DebugStep::Continue));
+    stops(3);
+    let ask = |method: &str| Request::AskDebugger {
+        task: 1,
+        method: method.into(),
+        params: serde_json::json!({}),
+    };
+    let Response::Answer(answer) = daemon.ask(&mut client, ask("evaluate")) else { panic!() };
+    assert_eq!(answer["result"], "3");
+    daemon.ask(&mut client, step(DebugStep::Continue));
+    let ended = DebugState::Ended { code: Some(7) };
+    daemon.until("the program to end", || {
+        (daemon.overview().debugging[0].state == ended).then_some(())
+    });
+    let output = daemon.ask(&mut client, Request::DebugOutput { task: 1, from: 0 });
+    let text = r#"["one two"]"#;
+    assert_eq!(output, Response::DebugOutput { text: text.into(), end: text.len() as u64 });
+    daemon.ask(&mut client, step(DebugStep::Stop));
+    assert_eq!(daemon.overview().debugging, []);
 }
 
 /// A server can run what a project tells it to.

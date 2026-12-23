@@ -25,6 +25,7 @@ use mustercode_protocol::{
 
 use crate::{
     commands::{COMMANDS, Command, Run, key_text},
+    debug::{Debugger, Given},
     editor::{EditorEvent, FileEditor, Use},
     link::{FromDaemon, Link, Messages},
     model::{OverviewExt as _, is_agent, session_title, split_command, state_text},
@@ -38,6 +39,7 @@ use crate::{
 
 /// Until the session is shown, which gives it its real size.
 const FIRST_SIZE: TerminalSize = TerminalSize { cols: 100, rows: 30 };
+const DEBUGGER_HEIGHT: f32 = 260.;
 const MOST_SPLITS: usize = 4;
 const LISTED: usize = 100;
 
@@ -122,12 +124,12 @@ pub struct Workspace {
     focus: FocusHandle,
     sidebar: Entity<Sidebar>,
     agents: Vec<Agent>,
-    inbox: bool,
+    pub inbox: bool,
     pub task: Option<TaskId>,
     layouts: HashMap<TaskId, Layout>,
     /// The side while there is no task.
     loose_side: Side,
-    panes: Vec<Entity<Pane>>,
+    pub panes: Vec<Entity<Pane>>,
     pane_events: Vec<Subscription>,
     pub review: Option<Entity<Review>>,
     pub page: Option<Entity<Page>>,
@@ -136,9 +138,12 @@ pub struct Workspace {
     pub editor: Option<(PathBuf, Entity<FileEditor>)>,
     /// Where the user came from in the code.
     pub trail: Vec<Side>,
+    /// The program that is being debugged in the current task.
+    pub debugger: Option<(Entity<Debugger>, Subscription)>,
+    pub given: Given,
     side_events: Option<Subscription>,
     /// The user was in the review or the file, not in a session.
-    in_side: bool,
+    pub in_side: bool,
     /// Go there once the daemon lists it. The flag asks for a split.
     awaited: Option<(SessionId, bool)>,
     /// What the daemon knows that the user is looking at.
@@ -181,6 +186,8 @@ impl Workspace {
             unsent: vec![],
             editor: None,
             trail: vec![],
+            debugger: None,
+            given: Given::new(),
             side_events: None,
             in_side: false,
             awaited: None,
@@ -406,6 +413,7 @@ impl Workspace {
             }
         }
         self.sync_side(window, cx);
+        self.sync_debugger(window, cx);
         let shown = sidebar::Shown { overview, task: self.task, inbox: self.inbox };
         self.sidebar.update(cx, |sidebar, cx| sidebar.show(shown, cx));
         self.tell_looking(window, cx);
@@ -1460,6 +1468,16 @@ impl Workspace {
             | Command::Problems
             | Command::NextProblem
             | Command::Trust => self.run_code(command, window, cx),
+            Command::Breakpoint
+            | Command::Debug
+            | Command::DebugWith
+            | Command::DebugPause
+            | Command::DebugStop
+            | Command::StepOver
+            | Command::StepInto
+            | Command::StepOut
+            | Command::Calls
+            | Command::Evaluate => self.run_debug(command, window, cx),
             Command::Issues
             | Command::MergeRequests
             | Command::TaskMerge
@@ -1661,6 +1679,10 @@ impl Render for Workspace {
             .min_w_0()
             .children(self.tabs(cx))
             .child(div().flex_1().min_h_0().child(self.content(cx)))
+            .children(self.debugger.as_ref().map(|(debugger, _)| {
+                let view = debugger.clone().cached(StyleRefinement::default().size_full());
+                div().flex_none().w_full().h(px(DEBUGGER_HEIGHT)).child(view)
+            }))
             .children(self.problem(cx));
         let sidebar = self.sidebar.clone().cached(StyleRefinement::default().size_full());
         let panels = h_resizable("main")

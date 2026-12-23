@@ -5,6 +5,7 @@
 mod acp;
 pub mod agents;
 mod core;
+mod debug;
 mod detect;
 pub mod environment;
 mod forge;

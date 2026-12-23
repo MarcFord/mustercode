@@ -8,6 +8,7 @@ extern crate gpui_kit as gpui;
 
 mod code;
 mod commands;
+mod debug;
 mod editor;
 mod forge;
 mod inbox;
@@ -40,7 +41,7 @@ fn main() {
     let project = project.and_then(|path| std::path::absolute(path).ok());
     // Connecting does not hold up the first drawing.
     let (link, messages) = Link::connect();
-    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
+    gpui_kit::application().with_assets(debug::Assets).run(move |cx| {
         gpui_kit::init(cx);
         // A picture of the window alone would miss them.
         #[cfg(feature = "driver")]

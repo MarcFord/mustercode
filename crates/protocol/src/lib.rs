@@ -5,6 +5,7 @@
 
 mod client;
 mod content;
+mod debug;
 mod files;
 mod forge;
 mod language;
@@ -12,10 +13,14 @@ mod review;
 mod system;
 mod transport;
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 pub use client::*;
 pub use content::*;
+pub use debug::*;
 pub use files::*;
 pub use forge::*;
 pub use language::*;
@@ -25,7 +30,7 @@ pub use system::*;
 pub use transport::*;
 
 /// Raised whenever a message changes in a way older peers cannot read.
-pub const PROTOCOL: u32 = 5;
+pub const PROTOCOL: u32 = 6;
 
 /// Set in the environment of every program the daemon starts.
 pub const SESSION_VARIABLE: &str = "MUSTERCODE_SESSION";
@@ -307,6 +312,33 @@ pub enum Request {
     FilesChanged {
         task: TaskId,
     },
+    /// The lines of one file, from 1, that replace the earlier ones.
+    SetBreakpoints {
+        task: TaskId,
+        path: String,
+        lines: Vec<u32>,
+    },
+    /// Runs the program that a file belongs to under a debugger.
+    Debug {
+        task: TaskId,
+        path: String,
+        arguments: Vec<String>,
+    },
+    DebugStep {
+        task: TaskId,
+        step: DebugStep,
+    },
+    /// What the program wrote, from this byte on.
+    DebugOutput {
+        task: TaskId,
+        from: u64,
+    },
+    /// Asks the debugger about a program that stands still, in its protocol.
+    AskDebugger {
+        task: TaskId,
+        method: String,
+        params: serde_json::Value,
+    },
     /// Asks a language server about an open file, in its own protocol.
     AskLanguage {
         task: TaskId,
@@ -385,6 +417,9 @@ impl Request {
                 | Self::SetCopies { .. }
                 | Self::Help { .. }
                 | Self::FilesChanged { .. }
+                | Self::Debug { .. }
+                | Self::DebugStep { .. }
+                | Self::AskDebugger { .. }
                 | Self::AskLanguage { .. }
         )
     }
@@ -440,7 +475,11 @@ pub enum Response {
     Wiki(Wiki),
     Content(Content),
     Help(Help),
-    /// What a language server has answered.
+    DebugOutput {
+        text: String,
+        end: u64,
+    },
+    /// What a language server or debugger has answered.
     Answer(serde_json::Value),
 }
 
@@ -487,6 +526,7 @@ pub struct Overview {
     /// Oldest first.
     pub tasks: Vec<TaskInfo>,
     pub sessions: Vec<SessionInfo>,
+    pub debugging: Vec<Debugging>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -526,6 +566,9 @@ pub struct TaskInfo {
     pub issue: Option<u64>,
     #[serde(default)]
     pub merge: Option<TaskMerge>,
+    /// Where a debugger stops: lines from 1, by the file's path in the task.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub breakpoints: BTreeMap<String, Vec<u32>>,
 }
 
 impl TaskInfo {

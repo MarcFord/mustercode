@@ -21,6 +21,8 @@ pub struct Settings {
     pub forges: BTreeMap<String, ForgeKind>,
     /// Which language server to run, by the ending of the file.
     pub languages: Chosen,
+    /// The same for debuggers.
+    pub debuggers: Chosen,
     /// Seconds between two looks at a pipeline that is running.
     pub pipeline_interval: u64,
 }
@@ -44,6 +46,7 @@ impl Default for Settings {
             notify_command: vec![],
             forges: BTreeMap::new(),
             languages: Chosen::new(),
+            debuggers: Chosen::new(),
             pipeline_interval: 30,
         }
     }

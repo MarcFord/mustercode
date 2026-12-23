@@ -429,6 +429,18 @@ fn handle(
             daemon.close_document(task, &path, client.number)?;
         }
         Request::FilesChanged { task } => daemon.files_changed(task)?,
+        Request::SetBreakpoints { task, path, lines } => {
+            daemon.set_breakpoints(task, &path, lines)?;
+        }
+        Request::Debug { task, path, arguments } => daemon.debug(task, path, arguments)?,
+        Request::DebugStep { task, step } => daemon.debuggers.step(task, step)?,
+        Request::DebugOutput { task, from } => {
+            let (text, end) = daemon.debuggers.output(task, from)?;
+            return Ok(Response::DebugOutput { text, end });
+        }
+        Request::AskDebugger { task, method, params } => {
+            return Ok(Response::Answer(daemon.debuggers.ask(task, &method, params)?));
+        }
         Request::AskLanguage { task, path, method, params } => {
             let answer = daemon.ask_language(task, &path, &method, params)?;
             return Ok(Response::Answer(answer));

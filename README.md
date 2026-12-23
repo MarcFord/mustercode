@@ -6,7 +6,8 @@ Bring any AI agent that runs in a terminal or speaks the
 tasks are the main screen, and they keep running when you close the window.
 
 **This is early work.** The background daemon, its command line tool and a
-window with review, git, a simple editor, and GitHub and GitLab exist. See [docs/design.md](docs/design.md) for the plan.
+window with review, git, an editor with language servers and debugging, and GitHub
+and GitLab exist. See [docs/design.md](docs/design.md) for the plan.
 
 ## Try it
 
@@ -84,6 +85,22 @@ you close the last one. Code from someone else's fork gets one only when you all
 | F8, Shift+F8 | Next problem, all problems |
 | Ctrl+Shift+. (Cmd+Shift+.) | Names in this file |
 
+### Debugging
+
+Go, Python, JavaScript and TypeScript run under the debugger that you have
+installed: [Delve](https://github.com/go-delve/delve), `debugpy`, or
+[`js-debug`](https://github.com/microsoft/vscode-js-debug). A Python environment
+in `.venv` or `venv` is used. A Go file runs its package, and a `_test.go` file
+its tests. The program goes on when you close the window.
+
+| Key | |
+| --- | --- |
+| F9, or a click on the line's number | Stop at this line, or no longer |
+| F5, Ctrl+F5 | Run this file or continue, run it with arguments |
+| F10, F11, Shift+F11 | Next line, into the call, out of it |
+| Shift+F9 | Look at a value or an expression |
+| F6, Shift+F5 | Pause, end the program |
+
 ## GitHub and GitLab
 
 Mustercode uses the [`gh`](https://cli.github.com) and
@@ -152,6 +169,9 @@ pipeline_interval = 30    # seconds, while a pipeline of a task is running
 
 [languages]               # your own choice of server, by file ending
 py = ["pylsp"]
+
+[debuggers]               # the same for debuggers
+ts = ["node", "/path/to/js-debug/src/dapDebugServer.js"]
 
 [forges]                  # only for servers whose name does not say it
 "code.example.com" = "gitlab"

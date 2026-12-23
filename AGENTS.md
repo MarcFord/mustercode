@@ -8,6 +8,7 @@ decisions and marks which are still proposed.
 
 Stage 0 is done. `spikes/stage0` is a throwaway prototype, not the product: read
 its README for lessons, but do not build on its code.
+Stage 5 (language servers and debugging) is built and on its branch.
 Stages 1 (the daemon and command line tool), 2 (the window), 3 (tasks and
 review) and 4 (GitHub and GitLab) are done and in `crates`.
 `docs/platforms.md` lists what each system lacks.
@@ -66,6 +67,9 @@ Low memory use and speed guide every decision. This is why we use Rust.
   what the user has installed: never install or download one, and never take one
   from the project's folder. Never let a server run a command or change a file by
   itself, and start none for code from a fork before the user allows it.
+- Only the daemon runs debuggers, in `crates/daemon/src/debug.rs`, and only when
+  the user starts one. Whoever reaches a debugger can run anything as the user,
+  so none may listen where others can connect.
 - After a restart, run again only shells and known agents, never other commands.
 - Do not use a terminal or agent while holding the session lock. See the note at
   the top of `crates/daemon/src/core.rs`.

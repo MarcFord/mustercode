@@ -2,12 +2,12 @@
 //!
 //! Named `claude` it behaves like Claude Code in a terminal, hooks included.
 //! With the argument `acp` it speaks the Agent Client Protocol.
-//! With the argument `lsp` it is a language server.
+//! With the argument `lsp` it is a language server, with `dap` a debugger.
 //! Named `gh` or `glab` it answers with the files that a test put next to it.
 
 use std::{
     fs::OpenOptions,
-    io::{BufRead as _, Read as _, Write as _, stdin},
+    io::{BufRead, Read as _, Write as _, stdin},
     process::{Command, Stdio},
 };
 
@@ -18,8 +18,81 @@ fn main() {
     match arguments.first().map(String::as_str) {
         Some("acp") => acp(),
         Some("lsp") => language_server(),
+        Some("dap") => debugger(),
         Some("api") => forge(&arguments),
         _ => claude(&arguments),
+    }
+}
+
+/// Reads one message with a length before it.
+fn next(input: &mut impl BufRead) -> Option<Value> {
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        if input.read_line(&mut line).unwrap() == 0 {
+            return None;
+        }
+        match line.trim_end().split_once(": ") {
+            Some((_, value)) => length = value.parse().unwrap(),
+            None => break,
+        }
+    }
+    let mut body = vec![0; length];
+    input.read_exact(&mut body).unwrap();
+    Some(serde_json::from_slice(&body).unwrap())
+}
+
+fn send(message: &Value) {
+    let text = message.to_string();
+    print!("Content-Length: {}\r\n\r\n{text}", text.len());
+    std::io::stdout().flush().unwrap();
+}
+
+/// Stops at each breakpoint in turn, and then ends.
+fn debugger() {
+    let mut input = stdin().lock();
+    let mut lines = vec![];
+    let mut program = Value::Null;
+    let event = |event: &str, body: Value| {
+        send(&json!({ "seq": 0, "type": "event", "event": event, "body": body }));
+    };
+    while let Some(message) = next(&mut input) {
+        let command = message["command"].as_str().unwrap();
+        let arguments = &message["arguments"];
+        let line = lines.first().cloned().unwrap_or_default();
+        let answer = match command {
+            "initialize" => json!({ "supportsConfigurationDoneRequest": true }),
+            "stackTrace" => json!({ "stackFrames": [{ "id": 1, "name": "main", "line": line,
+                "column": 1, "source": { "path": program } }] }),
+            "evaluate" => json!({ "result": "3", "variablesReference": 0 }),
+            _ => json!({}),
+        };
+        send(&json!({ "seq": 0, "type": "response", "request_seq": message["seq"],
+            "success": true, "command": command, "body": answer }));
+        match command {
+            "launch" => {
+                program = arguments["program"].clone();
+                event("output", json!({ "output": arguments["args"].to_string() }));
+                event("initialized", json!({}));
+            }
+            "setBreakpoints" => {
+                let points = arguments["breakpoints"].as_array().unwrap().iter();
+                lines = points.map(|point| point["line"].clone()).collect();
+            }
+            "configurationDone" | "continue" => {
+                if command == "continue" {
+                    lines.remove(0);
+                }
+                if lines.is_empty() {
+                    event("exited", json!({ "exitCode": 7 }));
+                    event("terminated", json!({}));
+                } else {
+                    event("stopped", json!({ "reason": "breakpoint", "threadId": 1 }));
+                }
+            }
+            "disconnect" => return,
+            _ => {}
+        }
     }
 }
 
@@ -27,26 +100,8 @@ fn main() {
 /// as a whole.
 fn language_server() {
     let mut input = stdin().lock();
-    let send = |message: Value| {
-        let text = message.to_string();
-        print!("Content-Length: {}\r\n\r\n{text}", text.len());
-        std::io::stdout().flush().unwrap();
-    };
-    loop {
-        let mut length = 0;
-        loop {
-            let mut line = String::new();
-            if input.read_line(&mut line).unwrap() == 0 {
-                return;
-            }
-            match line.trim_end().split_once(": ") {
-                Some((_, value)) => length = value.parse().unwrap(),
-                None => break,
-            }
-        }
-        let mut body = vec![0; length];
-        input.read_exact(&mut body).unwrap();
-        let message: Value = serde_json::from_slice(&body).unwrap();
+    let send = |message: Value| send(&message);
+    while let Some(message) = next(&mut input) {
         let params = &message["params"];
         let reply = |result: Value| {
             send(json!({ "jsonrpc": "2.0", "id": message["id"], "result": result }));

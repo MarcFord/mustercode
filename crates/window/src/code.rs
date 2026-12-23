@@ -56,6 +56,19 @@ impl Workspace {
         Some(real(self.current_task()?.folder()))
     }
 
+    pub fn side_for(&self, path: &Path, at: Position) -> Side {
+        let path = real(path);
+        let inside = self.code_folder().and_then(|folder| {
+            let name = path.strip_prefix(folder).ok()?.components();
+            let name: Vec<_> = name.map(|part| part.as_os_str().to_string_lossy()).collect();
+            Some(name.join("/"))
+        });
+        match inside {
+            Some(name) => Side::File(name, at),
+            None => Side::Outside(path, at),
+        }
+    }
+
     /// Goes to a place in any file. One that is not the task's is only read.
     pub fn go_to_place(
         &mut self,
@@ -64,16 +77,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let path = real(path);
-        let inside = self.code_folder().and_then(|folder| {
-            let name = path.strip_prefix(folder).ok()?.components();
-            let name: Vec<_> = name.map(|part| part.as_os_str().to_string_lossy()).collect();
-            Some(name.join("/"))
-        });
-        let side = match inside {
-            Some(name) => Side::File(name, at),
-            None => Side::Outside(path, at),
-        };
+        let side = self.side_for(path, at);
         if let Some(editor) = self.open_editor() {
             let here = editor.read(cx).place(cx);
             let was = match self.side() {
@@ -89,7 +93,7 @@ impl Workspace {
         self.show_place(side, window, cx);
     }
 
-    fn show_place(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn show_place(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
         let at = match &side {
             Side::File(_, at) | Side::Outside(_, at) => *at,
             _ => return,
