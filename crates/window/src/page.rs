@@ -60,12 +60,29 @@ pub enum PageEvent {
 }
 
 /// What the text that is being written is for.
+#[derive(Clone)]
 enum Writing {
     Nothing,
     Comment,
     /// The thread, and what to call it.
     Answer(String, SharedString),
     Form,
+}
+
+/// What was written on a page that is not shown any more.
+pub struct Unsent {
+    project: PathBuf,
+    subject: Subject,
+    writing: Writing,
+    title: SharedString,
+    text: SharedString,
+    draft: bool,
+}
+
+impl Unsent {
+    pub fn is_for(&self, project: &Path, subject: &Subject) -> bool {
+        self.project == project && self.subject == *subject
+    }
 }
 
 enum Content {
@@ -242,6 +259,26 @@ impl Page {
         };
         this.refresh(cx);
         this
+    }
+
+    /// What would be lost with this page.
+    pub fn unsent(&self, cx: &App) -> Option<Unsent> {
+        let (title, text) = (self.title.read(cx).value(), self.text.read(cx).value());
+        let empty = title.trim().is_empty() && text.trim().is_empty();
+        (!empty).then(|| Unsent {
+            project: self.project.clone(),
+            subject: self.subject.clone(),
+            writing: self.writing.clone(),
+            title,
+            text,
+            draft: self.draft,
+        })
+    }
+
+    pub fn write_on(&mut self, unsent: Unsent, window: &mut Window, cx: &mut Context<Self>) {
+        self.title.update(cx, |title, cx| title.set_value(unsent.title, window, cx));
+        self.text.update(cx, |text, cx| text.set_value(unsent.text, window, cx));
+        (self.writing, self.draft) = (unsent.writing, unsent.draft);
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -436,9 +473,13 @@ impl Page {
             _ => return,
         };
         let this = cx.weak_entity();
-        self.link.ask(request, move |answer, _, cx| {
+        self.link.ask(request, move |answer, window, cx| {
             let Response::Topic(made) = answer else { return };
-            let _ = this.update(cx, |_, cx| cx.emit(PageEvent::Open(Subject::Topic(made))));
+            let _ = this.update(cx, |this, cx| {
+                this.title.update(cx, |title, cx| title.set_value("", window, cx));
+                this.text.update(cx, |text, cx| text.set_value("", window, cx));
+                cx.emit(PageEvent::Open(Subject::Topic(made)));
+            });
         });
     }
 

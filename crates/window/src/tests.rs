@@ -781,3 +781,23 @@ fn a_project_without_tasks_can_show_its_pipeline(cx: &mut TestAppContext) {
     test.run(Command::CloseSide, cx);
     assert!(cx.read(|cx| test.workspace.read(cx).page.is_none()));
 }
+
+#[gpui_kit::test]
+fn a_half_written_issue_is_kept(cx: &mut TestAppContext) {
+    let test = Test::new(three(), cx);
+    test.run(Command::NewIssue, cx);
+    test.type_text("It br", cx);
+    test.run(Command::NextTask, cx);
+    test.run(Command::PreviousTask, cx);
+    test.run(Command::NewIssue, cx);
+    test.press("end", cx);
+    test.type_text("eaks", cx);
+    test.press(SEND, cx);
+    let title = "It breaks".into();
+    let new = Request::NewIssue { project: "/a".into(), title, text: String::new() };
+    test.answer(|request| *request == new, Response::Topic(TopicId::issue(9)), cx);
+    // It was sent, so the next one starts empty.
+    test.run(Command::NewIssue, cx);
+    test.press(SEND, cx);
+    assert!(!test.asked().iter().any(|r| matches!(r, Request::NewIssue { .. })));
+}

@@ -27,7 +27,7 @@ use crate::{
     editor::{EditorEvent, FileEditor},
     link::{FromDaemon, Link, Messages},
     model::{OverviewExt as _, is_agent, session_title, split_command, state_text},
-    page::{Page, PageEvent, Subject},
+    page::{Page, PageEvent, Subject, Unsent},
     pane::{Pane, PaneEvent},
     picker::{Choice, Picker},
     review::{Review, ReviewEvent},
@@ -127,6 +127,7 @@ pub struct Workspace {
     pane_events: Vec<Subscription>,
     pub review: Option<Entity<Review>>,
     pub page: Option<Entity<Page>>,
+    unsent: Vec<Unsent>,
     /// With the folder that the file is in.
     editor: Option<(PathBuf, Entity<FileEditor>)>,
     side_events: Option<Subscription>,
@@ -171,6 +172,7 @@ impl Workspace {
             pane_events: vec![],
             review: None,
             page: None,
+            unsent: vec![],
             editor: None,
             side_events: None,
             in_side: false,
@@ -214,7 +216,7 @@ impl Workspace {
         self.panes.clear();
         self.pane_events.clear();
         self.review = None;
-        self.page = None;
+        self.drop_page(cx);
         self.problem = None;
         self.link.send(Request::Watch);
         self.ask_agents(cx);
@@ -427,7 +429,7 @@ impl Workspace {
             self.review = None;
         }
         if !matches!(side, Side::Page(..)) {
-            self.page = None;
+            self.drop_page(cx);
         }
         if !matches!(side, Side::File(..) | Side::WikiFile(_)) {
             self.editor = None;
@@ -457,14 +459,28 @@ impl Workspace {
                     page.project == project && page.subject == subject
                 };
                 if self.page.as_ref().filter(same).is_none() {
+                    self.drop_page(cx);
+                    let at = self.unsent.iter().position(|text| text.is_for(&project, &subject));
+                    let unsent = at.map(|at| self.unsent.remove(at));
                     let link = self.link.clone();
-                    let page = cx.new(|cx| Page::new(project, subject, link, window, cx));
+                    let page = cx.new(|cx| {
+                        let mut page = Page::new(project, subject, link, window, cx);
+                        if let Some(unsent) = unsent {
+                            page.write_on(unsent, window, cx);
+                        }
+                        page
+                    });
                     self.side_events = Some(cx.subscribe_in(&page, window, Self::on_page));
                     self.page = Some(page);
                 }
             }
             _ => self.in_side = false,
         }
+    }
+
+    /// Keeps what the user wrote there, for when they come back.
+    fn drop_page(&mut self, cx: &App) {
+        self.unsent.extend(self.page.take().and_then(|page| page.read(cx).unsent(cx)));
     }
 
     fn open_file(
