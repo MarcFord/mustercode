@@ -16,8 +16,11 @@ Platform code is in `crates/daemon/src/platform` and `crates/protocol/src/system
 
 ## To do
 
-- **Linux: try the window on KDE and GNOME.** GNOME leaves the title bar to the
-  program. The code for that has not been used yet.
+- **Linux: use the window by hand on full KDE and GNOME desktops.** It was tried with
+  their window managers, KWin and Mutter, without a screen: it opens, takes keys, and on
+  GNOME our own title bar can enlarge and close it. How it looks was not checked.
+- **macOS and Windows: sign the programs.** Both systems warn about them until then.
+  This needs an Apple Developer account and a certificate for Windows.
 - **macOS and Windows: use worktrees and the review by hand.** Their tests pass
   only in CI, and Windows has limits on the length of paths.
 - **All: publish a wiki for real.** Issues and merge requests were tried on GitHub
