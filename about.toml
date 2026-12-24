@@ -1,0 +1,10 @@
+# The licences of everything that is built into the programs. The list of the
+# ones we accept is that of deny.toml.
+accepted = [
+    "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "MIT", "0BSD", "BSD-2-Clause", "BSD-3-Clause",
+    "BSL-1.0", "CC0-1.0", "ISC", "MPL-2.0", "Unicode-3.0", "Zlib",
+]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-pc-windows-msvc"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+private = { ignore = true }

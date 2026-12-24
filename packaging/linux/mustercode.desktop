@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Mustercode
+GenericName=IDE for coding agents
+Comment=Run, watch and review many coding agents
+Exec=mustercode-window %f
+Icon=mustercode
+Terminal=false
+Categories=Development;IDE;
+MimeType=inode/directory;
+StartupWMClass=mustercode

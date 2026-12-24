@@ -1,0 +1,129 @@
+# Builds the packages, and tries them on clean systems. A tag such as v0.1.0
+# also makes a release, as a draft that a person has to publish.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+    branches-ignore: [main]
+    paths: ["packaging/**", "scripts/package.sh", "about.*", ".github/workflows/release.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest one, because the programs need its C library or a newer one.
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag fits the version
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: rustup toolchain install && rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Libraries for the window
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+      - name: nfpm
+        if: runner.os == 'Linux'
+        run: |
+          GOBIN="$HOME/bin" go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+      - run: scripts/package.sh ${{ matrix.target }}
+        shell: bash
+      - name: Try the app
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          hdiutil attach -quiet target/packages/*.dmg
+          cp -R /Volumes/Mustercode/Mustercode.app /Applications/
+          codesign --verify --deep --strict /Applications/Mustercode.app
+          sudo ln -s /Applications/Mustercode.app/Contents/MacOS/mustercode /usr/local/bin/mustercode
+          scripts/try-package.sh
+      - name: Try the installer
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          setup=$(ls target/packages/*-setup.exe)
+          for _ in 1 2; do # The second time is an update while the daemon runs.
+            MSYS2_ARG_CONV_EXCL='*' "$setup" /VERYSILENT /SUPPRESSMSGBOXES /TASKS=path
+            PATH="$(cygpath "$LOCALAPPDATA")/Programs/Mustercode:$PATH" scripts/try-package.sh
+          done
+          MSYS2_ARG_CONV_EXCL='*' "$(cygpath "$LOCALAPPDATA")/Programs/Mustercode/unins000.exe" /VERYSILENT
+          sleep 5
+          test ! -e "$(cygpath "$LOCALAPPDATA")/Programs/Mustercode/mustercode.exe"
+          ! reg query 'HKCU\Environment' -v Path | grep -i 'Programs.Mustercode'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            target/packages/*.tar.gz
+            target/packages/*.deb
+            target/packages/*.rpm
+            target/packages/*.pkg.tar.zst
+            target/packages/*.dmg
+            target/packages/*.exe
+          if-no-files-found: error
+
+  try:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "ubuntu:22.04", install: "apt-get update -q && apt-get install -qy ./*.deb" }
+          - { image: "debian:13", install: "apt-get update -q && apt-get install -qy ./*.deb" }
+          - { image: "fedora:latest", install: "dnf install -qy ./*.rpm" }
+          - { image: "archlinux:latest", install: "pacman -Sy --noconfirm archlinux-keyring && pacman -Su --noconfirm && pacman -U --noconfirm ./*.pkg.tar.zst" }
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: x86_64-unknown-linux-gnu
+          path: packages
+      - run: docker run --rm -v "$PWD:/here" -w /here/packages ${{ matrix.image }} sh -c '${{ matrix.install }} && bash /here/scripts/try-package.sh'
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [build, try]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: packages
+          merge-multiple: true
+      - run: sha256sum * > SHA256SUMS
+        working-directory: packages
+      # Lets anyone check that a file was built here, from this commit.
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: packages/*
+      - run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes packages/* -R "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,28 @@
+# Makes the .deb, .rpm and Arch packages. scripts/package.sh runs it.
+name: mustercode
+arch: ${ARCH}
+version: ${VERSION}
+section: devel
+maintainer: The Mustercode authors <noreply@github.com>
+description: An open source, agent-first IDE
+homepage: https://github.com/MarcFord/mustercode
+license: Apache-2.0
+contents:
+  - { src: "bin/mustercode", dst: /usr/bin/mustercode, file_info: { mode: 0755 } }
+  - { src: "bin/mustercode-window", dst: /usr/bin/mustercode-window, file_info: { mode: 0755 } }
+  - { src: "share/applications/mustercode.desktop", dst: /usr/share/applications/mustercode.desktop }
+  - { src: "share/icons/hicolor/scalable/apps/mustercode.svg", dst: /usr/share/icons/hicolor/scalable/apps/mustercode.svg }
+  - { src: "share/icons/hicolor/256x256/apps/mustercode.png", dst: /usr/share/icons/hicolor/256x256/apps/mustercode.png }
+  - { src: "share/doc/mustercode/LICENSE", dst: /usr/share/doc/mustercode/LICENSE }
+  - { src: "share/doc/mustercode/NOTICE", dst: /usr/share/doc/mustercode/NOTICE }
+  - { src: "share/doc/mustercode/THIRD-PARTY.txt", dst: /usr/share/doc/mustercode/THIRD-PARTY.txt }
+# The window opens Vulkan and Wayland by itself, so no tool finds these.
+overrides:
+  deb:
+    depends: [git, libc6 (>= 2.35), libfontconfig1, libvulkan1, libwayland-client0, libxcb1, libxcb-xkb1, libxkbcommon0, libxkbcommon-x11-0]
+    recommends: [libnotify-bin, mesa-vulkan-drivers]
+  rpm:
+    depends: [git, fontconfig, vulkan-loader, libwayland-client, libxcb, libxkbcommon, libxkbcommon-x11]
+    recommends: [libnotify, mesa-vulkan-drivers]
+  archlinux:
+    depends: [git, fontconfig, vulkan-icd-loader, wayland, libxcb, libxkbcommon, libxkbcommon-x11]

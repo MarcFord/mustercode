@@ -9,7 +9,12 @@ tasks are the main screen, and they keep running when you close the window.
 window with review, git, an editor with language servers and debugging, and GitHub
 and GitLab exist. See [docs/design.md](docs/design.md) for the plan.
 
-## Try it
+## Install
+
+There is no release yet. [docs/install.md](docs/install.md) says how it will work, and how to
+make the packages yourself.
+
+## Build it
 
 You need [rustup](https://rustup.rs); it installs the right Rust version. On
 Debian and Ubuntu, building the window also needs `libfontconfig1-dev`, `libxcb1-dev`,

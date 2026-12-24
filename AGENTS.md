@@ -11,6 +11,7 @@ its README for lessons, but do not build on its code.
 Stages 1 (the daemon and command line tool), 2 (the window), 3 (tasks and
 review), 4 (GitHub and GitLab), 5 (language servers and debugging) and 6 (agents
 working together) are done and in `crates`.
+Stage 7 (extensions and public release) is being built. There is no release yet.
 `docs/platforms.md` lists what each system lacks.
 
 ## Commands
@@ -18,6 +19,8 @@ working together) are done and in `crates`.
 - `cargo test --workspace`: all tests. End-to-end tests are in `crates/cli/tests`.
 - `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all`
 - `scripts/measure-window.sh`: the window against its budget in `docs/design.md`.
+- `scripts/package.sh`: packages for this system. `docs/install.md` says how to
+  release. Only the owner publishes a release or pushes a version tag.
 - `cargo deny check`: licences and known vulnerabilities.
 - Set `MUSTERCODE_DIR` to a temporary directory when running the program by
   hand, or it uses the developer's own sessions.
