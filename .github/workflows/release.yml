@@ -64,6 +64,9 @@ jobs:
       - name: Try the installer
         if: runner.os == 'Windows'
         shell: bash
+        env:
+          # For the installer too, which stops the daemon that it finds here.
+          MUSTERCODE_DIR: ${{ runner.temp }}\mc-try
         run: |
           setup=$(ls target/packages/*-setup.exe)
           for _ in 1 2; do # The second time is an update while the daemon runs.

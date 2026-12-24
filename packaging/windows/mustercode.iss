@@ -52,12 +52,26 @@ begin
   Result := Pos(';' + Uppercase(ExpandConstant('{app}')) + ';', ';' + Uppercase(UserPath) + ';') = 0;
 end;
 
+{ A program that runs cannot be opened for writing. }
+function IsFree(Tool: String): Boolean;
+var
+  Stream: TFileStream;
+begin
+  Result := False;
+  try
+    Stream := TFileStream.Create(Tool, fmOpenReadWrite);
+    Stream.Free;
+    Result := True;
+  except
+  end;
+end;
+
 { Windows cannot replace a program that runs. Agents that can continue their
   conversation do so when Mustercode opens again. }
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Tool: String;
-  Code: Integer;
+  Code, Tries: Integer;
 begin
   Result := '';
   Tool := ExpandConstant('{app}\mustercode.exe');
@@ -69,6 +83,12 @@ begin
       exit;
     end;
   Exec(Tool, 'daemon stop', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  for Tries := 1 to 50 do
+  begin
+    if IsFree(Tool) then exit;
+    Sleep(100);
+  end;
+  Result := 'Mustercode is still running. Close its windows and any terminal that uses it, and try again.';
 end;
 
 procedure CurUninstallStepChanged(Step: TUninstallStep);
