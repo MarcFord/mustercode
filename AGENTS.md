@@ -10,8 +10,9 @@ Stage 0 is done. `spikes/stage0` is a throwaway prototype, not the product: read
 its README for lessons, but do not build on its code.
 Stages 1 (the daemon and command line tool), 2 (the window), 3 (tasks and
 review), 4 (GitHub and GitLab), 5 (language servers and debugging) and 6 (agents
-working together) are done and in `crates`.
-Stage 7 (extensions and public release) is being built. There is no release yet.
+working together) are done and in `crates`. So is stage 7 (extensions and
+packages), except for trying the window by hand outside Hyprland. The first
+release, 0.1.0, is an early version and not signed, as the owner decided.
 `docs/platforms.md` lists what each system lacks.
 
 ## Commands

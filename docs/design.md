@@ -286,7 +286,8 @@ Themes: Tokyo Night, and following the active Omarchy theme.
 
 The first release bundles the languages above.
 
-(Proposed) Extensions are data: languages and themes in text files, and no code.
+Decided for now (2026-12-24): extensions are data, which means languages and themes in
+text files, and no code.
 
 - A runtime for plugins, as Zed and Lapce have, adds megabytes and a second way for
   code of others to run. Nothing we need yet asks for it.

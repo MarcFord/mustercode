@@ -11,8 +11,10 @@ and GitLab exist. See [docs/design.md](docs/design.md) for the plan.
 
 ## Install
 
-There is no release yet. [docs/install.md](docs/install.md) says how it will work, and how to
-make the packages yourself.
+[docs/install.md](docs/install.md) says which file of a
+[release](https://github.com/MarcFord/mustercode/releases) to take, and how to make the
+packages yourself. Version 0.1 is an early one: it was used by hand only on Linux with
+Hyprland, and macOS and Windows warn about it because it is not signed.
 
 ## Build it
 
