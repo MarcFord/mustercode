@@ -284,9 +284,18 @@ projects, the order is:
 
 Themes: Tokyo Night, and following the active Omarchy theme.
 
-The first release bundles the languages above. The extension system follows.
-Zed's extension API is Apache-2.0, so supporting its format is worth
-investigating.
+The first release bundles the languages above.
+
+(Proposed) Extensions are data: languages and themes in text files, and no code.
+
+- A runtime for plugins, as Zed and Lapce have, adds megabytes and a second way for
+  code of others to run. Nothing we need yet asks for it.
+- An extension can still name a language server, which runs as the user. So the
+  user sees every command first, and agrees. The daemon fetches the extension again
+  and adds it only if it still says the same.
+- A server is given by its name, never by a path, so an extension cannot bring one.
+- Not possible yet: colours for a language that is like none of ours, since that
+  needs a grammar, which is code. Debuggers and new agents are not covered either.
 
 ## Agents working together
 

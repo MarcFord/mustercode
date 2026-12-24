@@ -7,10 +7,10 @@ use std::{path::PathBuf, rc::Rc, sync::mpsc};
 use gpui_kit::{test::TestWindowExt as _, *};
 use mustercode_protocol::{
     About, Against, Agent, Ask, Call, Changes, Check, CheckState, Checks, Comment, Content,
-    Discussion, Event, Fate, Frame, Item, Kind, Leftover, Merge, MergeWay, Message, Overview,
-    PastPrompt, PermissionOption, Post, Proposal, Request, Response, Review, Run as Cells, Search,
-    ServerMessage, SessionId, SessionInfo, Standing, State, Style, TaskMerge, Thread, Topic,
-    TopicChange, TopicId, TopicKind, Transcript, Unfinished, Worktree,
+    Discussion, Event, Extension, Fate, Frame, Item, Kind, Leftover, Merge, MergeWay, Message,
+    Overview, PastPrompt, PermissionOption, Post, Proposal, Request, Response, Review,
+    Run as Cells, Search, ServerMessage, SessionId, SessionInfo, Standing, State, Style, TaskMerge,
+    Thread, Topic, TopicChange, TopicId, TopicKind, Transcript, Unfinished, Worktree,
 };
 
 use crate::{
@@ -876,6 +876,35 @@ fn the_user_decides_about_a_long_chain_of_agents(cx: &mut TestAppContext) {
     assert_eq!(test.asked(), [Request::Release { message: 8, send: false }]);
     test.press("enter", cx);
     assert!(test.asked().contains(&Request::Look { session: Some(2) }));
+}
+
+#[gpui_kit::test]
+fn an_extension_is_added_only_when_the_user_agrees(cx: &mut TestAppContext) {
+    let test = Test::new(three(), cx);
+    test.run(Command::Extensions, cx);
+    test.answer(|request| *request == Request::Extensions, Response::Extensions(vec![]), cx);
+    test.type_text("/x/dart", cx);
+    test.press("enter", cx);
+    let inspect = Request::InspectExtension { source: "/x/dart".into() };
+    let agreed = Extension {
+        name: "dart".into(),
+        description: String::new(),
+        languages: vec![],
+        themes: vec!["sea".into()],
+    };
+    test.answer(|request| *request == inspect, Response::Extension(agreed.clone()), cx);
+    test.press("enter", cx);
+    let add = Request::AddExtension { source: "/x/dart".into(), agreed: agreed.clone() };
+    assert!(!test.asked().contains(&add));
+
+    test.run(Command::Extensions, cx);
+    test.answer(|request| *request == Request::Extensions, Response::Extensions(vec![]), cx);
+    test.type_text("/x/dart", cx);
+    test.press("enter", cx);
+    test.answer(|request| *request == inspect, Response::Extension(agreed), cx);
+    test.press("down", cx);
+    test.press("enter", cx);
+    assert!(test.asked().contains(&add));
 }
 
 #[gpui_kit::test]

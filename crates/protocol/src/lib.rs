@@ -6,6 +6,7 @@
 mod client;
 mod content;
 mod debug;
+mod extensions;
 mod files;
 mod forge;
 mod language;
@@ -21,6 +22,7 @@ use std::{
 pub use client::*;
 pub use content::*;
 pub use debug::*;
+pub use extensions::*;
 pub use files::*;
 pub use forge::*;
 pub use language::*;
@@ -30,7 +32,7 @@ pub use system::*;
 pub use transport::*;
 
 /// Raised whenever a message changes in a way older peers cannot read.
-pub const PROTOCOL: u32 = 8;
+pub const PROTOCOL: u32 = 9;
 
 /// Set in the environment of every program the daemon starts.
 pub const SESSION_VARIABLE: &str = "MUSTERCODE_SESSION";
@@ -383,6 +385,20 @@ pub enum Request {
         project: PathBuf,
         limit: Option<u32>,
     },
+    /// Those that are installed.
+    Extensions,
+    /// What the extension in a folder or a git repository is, without adding it.
+    InspectExtension {
+        source: String,
+    },
+    /// Adds it, if it is still what the user has agreed to.
+    AddExtension {
+        source: String,
+        agreed: Extension,
+    },
+    RemoveExtension {
+        name: String,
+    },
     /// Starts an exited session again, resuming its conversation if possible.
     Restart {
         session: SessionId,
@@ -438,6 +454,8 @@ impl Request {
                 | Self::DebugStep { .. }
                 | Self::AskDebugger { .. }
                 | Self::AskLanguage { .. }
+                | Self::InspectExtension { .. }
+                | Self::AddExtension { .. }
         )
     }
 
@@ -476,6 +494,8 @@ pub enum Response {
     Prompts(Vec<PastPrompt>),
     Messages(Vec<Message>),
     Agents(Vec<Agent>),
+    Extensions(Vec<Extension>),
+    Extension(Extension),
     Started {
         session: SessionId,
     },

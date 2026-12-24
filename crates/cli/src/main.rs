@@ -13,8 +13,8 @@ use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand};
 use mustercode_daemon::{agents, environment, platform};
 use mustercode_protocol::{
-    Against, CHAIN_LIMIT, CheckState, Client, Content, Event, Item, Kind, Leftover, Message,
-    Outcome, Overview, Project, Proposal, Request, Response, Screen, Search, SessionId,
+    Against, CHAIN_LIMIT, CheckState, Client, Content, Event, Extension, Item, Kind, Leftover,
+    Message, Outcome, Overview, Project, Proposal, Request, Response, Screen, Search, SessionId,
     SessionInfo, SessionSpec, State, TaskId, TerminalSize, TopicId, TopicKind, Transcript,
     own_session,
 };
@@ -212,6 +212,9 @@ enum Command {
     Log { job: String },
     /// List the pages of this project's wiki, or print one
     Wiki { page: Option<String> },
+    /// Add languages and themes, or remove them
+    #[command(subcommand)]
+    Extension(ExtensionCommand),
     #[command(name = agents::HOOK_COMMAND, hide = true)]
     Hook,
     #[command(name = environment::PRINT_COMMAND, hide = true)]
@@ -229,6 +232,24 @@ struct SearchArguments {
     /// Only those assigned to you
     #[arg(long)]
     mine: bool,
+}
+
+#[derive(Subcommand)]
+enum ExtensionCommand {
+    /// List those that are installed, and what they do
+    List,
+    /// Show what an extension does, and add it if you agree. The same again
+    /// brings it up to date
+    Add {
+        /// A folder, or the address of a git repository
+        source: String,
+        /// Do not ask
+        #[arg(long)]
+        yes: bool,
+    },
+    Remove {
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -429,6 +450,7 @@ fn main() -> Result<()> {
             println!("{made}");
             Ok(())
         }
+        Command::Extension(command) => extension(command),
         Command::Peers => peers(),
         Command::Messages { limit } => {
             let project = std::env::current_dir()?;
@@ -514,6 +536,50 @@ fn main() -> Result<()> {
     }
 }
 
+fn print_extension(extension: &Extension) {
+    println!("{}  {}", extension.name, safe(&extension.description));
+    extension.effects().iter().for_each(|effect| println!("    {}", safe(effect)));
+}
+
+fn extension(command: ExtensionCommand) -> Result<()> {
+    let mut client = Client::connect_or_start(&std::env::current_exe()?)?;
+    match command {
+        ExtensionCommand::List => {
+            let Response::Extensions(all) = client.call(Request::Extensions)? else {
+                bail!("unexpected answer");
+            };
+            all.iter().for_each(print_extension);
+        }
+        ExtensionCommand::Add { source, yes } => {
+            let source = match Path::new(&source).is_dir() {
+                true => std::path::absolute(source)?.to_string_lossy().into_owned(),
+                false => source,
+            };
+            let request = Request::InspectExtension { source: source.clone() };
+            let Response::Extension(agreed) = client.call(request)? else {
+                bail!("unexpected answer");
+            };
+            print_extension(&agreed);
+            if !yes {
+                if !std::io::stdin().is_terminal() {
+                    bail!("not added; use --yes if you agree with this");
+                }
+                eprint!("Add it? [y/N] ");
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                if !matches!(answer.trim(), "y" | "Y" | "yes") {
+                    bail!("not added");
+                }
+            }
+            client.call(Request::AddExtension { source, agreed })?;
+        }
+        ExtensionCommand::Remove { name } => {
+            client.call(Request::RemoveExtension { name })?;
+        }
+    }
+    Ok(())
+}
+
 fn daemon(command: DaemonCommand) -> Result<()> {
     match command {
         DaemonCommand::Run => mustercode_daemon::run(),
@@ -595,7 +661,8 @@ fn act(session: &str, request: impl FnOnce(SessionId) -> Request) -> Result<()> 
 /// Starts the window, which is a program of its own so that this one stays small.
 fn open(directory: Option<PathBuf>) -> Result<()> {
     let name = format!("mustercode-window{}", std::env::consts::EXE_SUFFIX);
-    let program = std::env::current_exe()?.with_file_name(name);
+    // The tool can be a link into the folder where both are.
+    let program = std::env::current_exe()?.canonicalize()?.with_file_name(name);
     let mut command = std::process::Command::new(&program);
     if let Some(directory) = directory {
         let directory = std::path::absolute(directory)?;

@@ -125,6 +125,12 @@ its tests. The program goes on when you close the window.
 | Shift+F9 | Look at a value or an expression |
 | F6, Shift+F5 | Pause, end the program |
 
+### More languages and themes
+
+`mustercode extension add <folder or git address>` adds them. It shows what an
+extension does, and asks first. [docs/extensions.md](docs/extensions.md) says how
+to write one: it is a small text file.
+
 ## GitHub and GitLab
 
 Mustercode uses the [`gh`](https://cli.github.com) and
@@ -184,7 +190,7 @@ that could repeat its effects.
 notifications, after a change.
 
 ```toml
-theme = "system"          # or "tokyo-night", "tokyo-night-day"
+theme = "system"          # or "tokyo-night", "tokyo-night-day", or an extension's
 font = "JetBrains Mono"   # for terminals
 font_size = 13
 notifications = true

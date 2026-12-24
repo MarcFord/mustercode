@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 
 use lsp_types::{Diagnostic, DiagnosticSeverity, TextEdit, WorkspaceEdit};
-use mustercode_protocol::{Help, Request, Response, TaskId, TaskInfo, uri_file};
+use mustercode_protocol::{Help, Paths, Request, Response, TaskId, TaskInfo, uri_file};
 
 use crate::{
     commands::{Command, Run},
@@ -103,7 +103,14 @@ impl FileEditor {
     ) -> Result<Entity<Self>, String> {
         let path = folder.join(&name);
         let saved = read(&path)?;
-        let language = DiffFile::unchanged(name.clone(), "").language();
+        // An extension can say that it looks like a language that we know.
+        let like = Paths::find().ok().and_then(|paths| {
+            let ending = path.extension()?.to_str()?.to_lowercase();
+            let mut known = paths.extensions().into_iter().flat_map(|found| found.languages);
+            known.find(|language| language.endings.contains(&ending))?.like
+        });
+        let looks = like.map_or(name.clone(), |like| format!("file.{like}"));
+        let language = DiffFile::unchanged(looks, "").language();
         let state = cx.new(|cx| {
             let mut state = EditorState::new(window, cx).language(language).line_number(true);
             state.set_value(saved.clone(), window, cx);

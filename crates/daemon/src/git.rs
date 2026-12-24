@@ -80,6 +80,14 @@ impl Git<'_> {
         Ok(self.run(arguments)?.trim_end().to_owned())
     }
 
+    /// Fills this empty folder with the newest files at an address.
+    pub fn copy_newest(&self, address: &str) -> Result<()> {
+        // A link in it stays a small file, and leads nowhere.
+        let links = "core.symlinks=false";
+        let how = ["--quiet", "--depth=1", "--no-tags", "--config", links, "--"];
+        self.run(&[&["clone"], &how[..], &[address, "."]].concat()).map(drop)
+    }
+
     /// Whether this is the top of a repository that has a commit.
     pub fn has_commits(&self) -> bool {
         self.succeeds(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).unwrap_or(false)

@@ -20,7 +20,7 @@ const FONTS: &[&str] = &[
     "Liberation Mono",
 ];
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ThemeChoice {
     /// The Omarchy theme where there is one, otherwise light or dark as the
@@ -29,6 +29,9 @@ pub enum ThemeChoice {
     System,
     TokyoNight,
     TokyoNightDay,
+    /// From an extension.
+    #[serde(untagged)]
+    Named(String),
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -86,6 +89,7 @@ mod tests {
         let settings =
             Settings::parse("theme = 'tokyo-night-day'\nfont_size = 400\nnotifications = false");
         assert_eq!((settings.theme, settings.font_size), (ThemeChoice::TokyoNightDay, 48.));
+        assert_eq!(Settings::parse("theme = 'sea'").theme, ThemeChoice::Named("sea".into()));
         assert_eq!(Settings::parse("theme = 3").theme, ThemeChoice::System);
     }
 }

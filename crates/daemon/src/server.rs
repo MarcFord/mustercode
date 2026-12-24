@@ -491,6 +491,12 @@ fn handle(
         }
         Request::Release { message, send } => daemon.release(message, send)?,
         Request::SetChainLimit { project, limit } => daemon.set_chain_limit(&project, limit)?,
+        Request::Extensions => return Ok(Response::Extensions(daemon.paths.extensions())),
+        Request::InspectExtension { source } => {
+            return Ok(Response::Extension(daemon.inspect_extension(&source)?));
+        }
+        Request::AddExtension { source, agreed } => daemon.add_extension(&source, &agreed)?,
+        Request::RemoveExtension { name } => daemon.paths.remove_extension(&name)?,
         Request::Restart { session } => daemon.restart(session)?,
         Request::Close { session } => daemon.close(session)?,
         // The client sees the connection close once everything has ended.

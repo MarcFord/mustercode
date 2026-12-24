@@ -28,7 +28,7 @@ use crate::{
     detect::{Detector, Reading},
     environment::{Environment, UserEnvironment},
     git::{Git, slug},
-    language::{Languages, Tell},
+    language::{self, Languages, Tell},
     lock,
     merges::{Beginning, Watched},
     notify::{self, Notification},
@@ -69,6 +69,8 @@ pub struct Daemon {
     pub debuggers: Debuggers,
     /// Held while a copy of a wiki changes.
     pub wikis: Mutex<()>,
+    /// Held while an extension is fetched.
+    pub adding: Mutex<()>,
     stopping: AtomicBool,
 }
 
@@ -311,6 +313,7 @@ impl Daemon {
             languages: Arc::default(),
             debuggers: Debuggers::default(),
             wikis: Mutex::default(),
+            adding: Mutex::default(),
             stopping: AtomicBool::new(false),
         }))
     }
@@ -1133,8 +1136,8 @@ impl Daemon {
         let (folder, file) = self.file_of(id, path)?;
         // Whoever cannot push to the project has written the code.
         let ours = self.task(id)?.merge.is_none_or(|merge| merge.branch.is_some());
-        let (chosen, environment) = (&self.settings.languages, self.environment());
-        let help = self.languages.help(&folder, &file, ours || trusted, chosen, environment)?;
+        let (chosen, environment) = (self.chosen_servers(), self.environment());
+        let help = self.languages.help(&folder, &file, ours || trusted, &chosen, environment)?;
         if matches!(help, Help::Ready { .. }) {
             // A server that has just started has nothing to compare with yet.
             self.files_changed(id)?;
@@ -1165,7 +1168,14 @@ impl Daemon {
         tell: Tell,
     ) -> Result<()> {
         let (folder, file) = self.file_of(task, path)?;
-        self.languages.open(&folder, &file, client, text, tell)
+        let ending = file.extension().and_then(|ending| ending.to_str()).unwrap_or_default();
+        let ending = ending.to_lowercase();
+        let mut languages = self.paths.extensions().into_iter().flat_map(|found| found.languages);
+        let id =
+            languages.find(|language| language.endings.contains(&ending)).map(|found| found.id);
+        let server = self.chosen_servers().remove(&ending);
+        let of = language::Of { id: id.as_deref(), server: server.as_deref() };
+        self.languages.open(&folder, &file, of, client, text, tell)
     }
 
     pub fn change_document(

@@ -6,7 +6,7 @@ use gpui_kit::{
     component::{Theme, ThemeConfig, ThemeMode},
     *,
 };
-use mustercode_protocol::{CheckState, State};
+use mustercode_protocol::{CheckState, Paths, State};
 use serde::Deserialize;
 
 use crate::settings::{Settings, ThemeChoice};
@@ -74,20 +74,19 @@ pub fn check_color(state: CheckState, cx: &App) -> Hsla {
 
 /// Applies the theme, and again when what it follows changes.
 pub fn follow(settings: Settings, window: &mut Window, cx: &mut App) {
-    apply(settings.theme, window.appearance(), cx);
+    apply(&settings.theme, window.appearance(), cx);
     if settings.theme != ThemeChoice::System {
         return;
     }
     window
         .observe_window_appearance(move |window, cx| {
-            apply(settings.theme, window.appearance(), cx);
+            apply(&ThemeChoice::System, window.appearance(), cx);
             window.refresh();
         })
         .detach();
     #[cfg(target_os = "linux")]
     if let Some(directory) = omarchy() {
         let handle = window.window_handle();
-        let choice = settings.theme;
         cx.spawn(async move |cx| {
             let (sender, changes) = async_channel::bounded(1);
             // The watcher lives as long as this task, which waits without polling.
@@ -97,7 +96,7 @@ pub fn follow(settings: Settings, window: &mut Window, cx: &mut App) {
                 cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
                 let _ = changes.try_recv();
                 let applied = handle.update(cx, |_, window, cx| {
-                    apply(choice, window.appearance(), cx);
+                    apply(&ThemeChoice::System, window.appearance(), cx);
                     window.refresh();
                 });
                 if applied.is_err() {
@@ -133,19 +132,20 @@ fn omarchy() -> Option<PathBuf> {
     places.iter().map(|place| home.join(place)).find(|path| path.join("theme").exists())
 }
 
-fn apply(choice: ThemeChoice, appearance: WindowAppearance, cx: &mut App) {
+fn apply(choice: &ThemeChoice, appearance: WindowAppearance, cx: &mut App) {
     let light = matches!(appearance, WindowAppearance::Light | WindowAppearance::VibrantLight);
     let from_omarchy = || {
         let file = omarchy()?.join("theme/colors.toml");
         toml::from_str(&std::fs::read_to_string(file).ok()?).ok()
     };
     let own = |text| toml::from_str(text).expect("our themes are valid");
+    let usual = || own(if light { TOKYO_NIGHT_DAY } else { TOKYO_NIGHT });
+    let named = |name: &str| toml::from_str(&Paths::find().ok()?.theme(name)?).ok();
     let colors: Colors = match choice {
         ThemeChoice::TokyoNight => own(TOKYO_NIGHT),
         ThemeChoice::TokyoNightDay => own(TOKYO_NIGHT_DAY),
-        ThemeChoice::System => {
-            from_omarchy().unwrap_or_else(|| own(if light { TOKYO_NIGHT_DAY } else { TOKYO_NIGHT }))
-        }
+        ThemeChoice::System => from_omarchy().unwrap_or_else(usual),
+        ThemeChoice::Named(name) => named(name).unwrap_or_else(usual),
     };
     colors.apply(cx);
 }

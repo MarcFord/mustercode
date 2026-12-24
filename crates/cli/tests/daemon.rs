@@ -523,6 +523,45 @@ fn the_user_decides_about_messages_to_an_agent_that_acts_without_asking() {
 }
 
 #[test]
+fn an_extension_brings_a_language() {
+    let daemon = Daemon::new();
+    let project = daemon.repository();
+    std::fs::write(project.join("a.toy"), "wrong\n").unwrap();
+    let programs = daemon.path().join("programs");
+    std::fs::create_dir(&programs).unwrap();
+    let server = PathBuf::from(daemon.fake("toy-server"));
+    std::fs::rename(&server, programs.join(server.file_name().unwrap())).unwrap();
+    let extension = daemon.path().join("toy");
+    std::fs::create_dir(&extension).unwrap();
+    let manifest = "name = 'toy'\n[[languages]]\nendings = ['toy']\nid = 'toy'\n\
+                    server = ['toy-server', 'lsp']\n";
+    std::fs::write(extension.join("extension.toml"), manifest).unwrap();
+    let source = extension.to_str().unwrap();
+
+    daemon.run(&["new", "--here", "--cwd", project.to_str().unwrap(), "--", shell()]);
+    let help = || {
+        let request = Request::Help { task: 1, path: "a.toy".into(), trusted: false };
+        match daemon.ask(&mut daemon.client(), request) {
+            Response::Help(help) => help,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(help(), Help::Unknown);
+    // Nobody has agreed yet, and an agent may not.
+    assert!(daemon.refused(&["extension", "add", source]).contains("not added"));
+    assert!(from_session(&daemon, "1", &["extension", "add", "--yes", source]).is_err());
+    assert_eq!(help(), Help::Unknown);
+
+    let shown = daemon.run(&["extension", "add", "--yes", source]);
+    assert!(shown.contains("runs `toy-server lsp` for .toy files"), "{shown}");
+    assert!(matches!(help(), Help::Ready { server, .. } if server == "toy-server"));
+    assert!(daemon.run(&["extension", "list"]).contains("toy"));
+    daemon.run(&["extension", "remove", "toy"]);
+    assert_eq!(help(), Help::Unknown);
+    assert!(daemon.refused(&["extension", "add", "ext::sh -c x"]).contains("give a folder"));
+}
+
+#[test]
 fn messages_reach_only_agents_that_can_take_them() {
     let daemon = Daemon::new().quiet();
     let project = daemon.repository();

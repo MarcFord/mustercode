@@ -14,6 +14,10 @@ workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

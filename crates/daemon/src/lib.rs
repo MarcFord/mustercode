@@ -8,6 +8,7 @@ mod core;
 mod debug;
 mod detect;
 pub mod environment;
+mod extensions;
 mod forge;
 mod git;
 mod history;

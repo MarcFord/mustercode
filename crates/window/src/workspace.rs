@@ -19,8 +19,8 @@ use gpui_kit::{
     *,
 };
 use mustercode_protocol::{
-    Against, Agent, CHAIN_LIMIT, Event, Kind, Leftover, Message, Overview, Project, Request,
-    Response, ServerMessage, SessionId, SessionInfo, SessionSpec, State, TaskId, TaskInfo,
+    Against, Agent, CHAIN_LIMIT, Event, Extension, Kind, Leftover, Message, Overview, Project,
+    Request, Response, ServerMessage, SessionId, SessionInfo, SessionSpec, State, TaskId, TaskInfo,
     TerminalSize, TopicId,
 };
 
@@ -1045,6 +1045,61 @@ impl Workspace {
         self.open_picker(picker.choices(choices), window, cx);
     }
 
+    fn pick_extension(&mut self, cx: &mut Context<Self>) {
+        let this = cx.weak_entity();
+        self.link.ask(Request::Extensions, move |answer, window, cx| {
+            let Response::Extensions(all) = answer else { return };
+            let _ = this.update(cx, |this, cx| {
+                let hint = "Type a folder, or the address of a git repository, to add one";
+                let picker = Picker::new("Languages and themes", hint, window, cx);
+                let picker = picker.find(move |query, _, _, _| {
+                    let query = query.trim().to_owned();
+                    let fits = all.iter().filter(|extension| extension.name.contains(&query));
+                    let remove = |extension: &Extension| {
+                        let name = extension.name.clone();
+                        Choice::new(format!("Remove {name}"), move |this: &mut Self, window, cx| {
+                            let title = format!("Remove the extension {name}?");
+                            let request = Request::RemoveExtension { name: name.clone() };
+                            this.confirm(title, "Remove it", request, window, cx);
+                        })
+                        .detail(Some(clean(&extension.effects().join(" · "))))
+                    };
+                    let mut choices: Vec<_> = fits.map(remove).collect();
+                    if query.contains(['/', '\\', ':']) {
+                        let label = format!("Look at the extension in {query}");
+                        choices.push(Choice::new(label, move |this: &mut Self, _, cx| {
+                            this.inspect_extension(query.clone(), cx);
+                        }));
+                    }
+                    choices
+                });
+                this.open_picker(picker, window, cx);
+            });
+        });
+    }
+
+    /// Shows all that it does before it is added: it can name programs to run.
+    fn inspect_extension(&mut self, source: String, cx: &mut Context<Self>) {
+        let this = cx.weak_entity();
+        let request = Request::InspectExtension { source: source.clone() };
+        self.link.ask(request, move |answer, window, cx| {
+            let Response::Extension(agreed) = answer else { return };
+            let _ = this.update(cx, |this, cx| {
+                let does = clean(&agreed.effects().join(", "));
+                let title = format!("The extension {} {does}. Add it?", agreed.name);
+                let request = Request::AddExtension { source: source.clone(), agreed };
+                let choices = vec![
+                    Choice::new("Do not add it", |_, _, _| {}),
+                    Choice::new("Add it", move |this: &mut Self, _, _| {
+                        this.link.send(request.clone());
+                    }),
+                ];
+                let picker = Picker::new(title, "Do you agree?", window, cx).choices(choices);
+                this.open_picker(picker, window, cx);
+            });
+        });
+    }
+
     /// Asks for a folder by its path. This needs no file dialog, which some
     /// Linux desktops do not have.
     fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1447,6 +1502,7 @@ impl Workspace {
                     None => self.pick_project(title, window, cx, Self::pick_message),
                 }
             }
+            Command::Extensions => self.pick_extension(cx),
             Command::ChainLimit => {
                 let title = "Choose how often agents may prompt each other";
                 match self.sure_project() {

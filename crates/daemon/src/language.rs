@@ -88,6 +88,14 @@ pub type Tell = Arc<dyn Fn(Value) + Send + Sync>;
 /// The user's own servers, by file ending, before those that we know.
 pub type Chosen = BTreeMap<String, Vec<String>>;
 
+/// What the user or an extension says about the language of a file.
+#[derive(Clone, Copy, Default)]
+pub struct Of<'a> {
+    /// What servers call it.
+    pub id: Option<&'a str>,
+    pub server: Option<&'a [String]>,
+}
+
 #[derive(Default)]
 pub struct Languages {
     servers: Mutex<HashMap<Key, Arc<Server>>>,
@@ -218,12 +226,13 @@ impl Languages {
         &self,
         folder: &Path,
         file: &Path,
+        of: Of,
         client: u64,
         text: &str,
         tell: Tell,
     ) -> Result<()> {
-        let server = self.server_for(folder, file)?;
-        let language = known(file).map_or("plaintext", |known| known.1);
+        let server = self.server_for(folder, file, of.server)?;
+        let language = of.id.or(known(file).map(|known| known.1)).unwrap_or("plaintext");
         {
             let mut inner = lock(&server.inner);
             if inner.documents.get(file).is_some_and(|document| document.client != client) {
@@ -252,7 +261,7 @@ impl Languages {
         client: u64,
         edits: &[DocumentEdit],
     ) -> Result<()> {
-        let server = self.server_for(folder, file)?;
+        let server = self.server_for(folder, file, None)?;
         let version = server.document(file, client, |document| {
             document.version += 1;
             document.version
@@ -275,14 +284,14 @@ impl Languages {
     }
 
     pub fn saved(&self, folder: &Path, file: &Path, client: u64) -> Result<()> {
-        let server = self.server_for(folder, file)?;
+        let server = self.server_for(folder, file, None)?;
         server.document(file, client, |_| ())?;
         server.notify("textDocument/didSave", json!({ "textDocument": id(file) }));
         Ok(())
     }
 
     pub fn close(&self, folder: &Path, file: &Path, client: u64) -> Result<()> {
-        let server = self.server_for(folder, file)?;
+        let server = self.server_for(folder, file, None)?;
         server.document(file, client, |_| ())?;
         self.close_in(&server, |path, _| path == file);
         Ok(())
@@ -321,7 +330,7 @@ impl Languages {
         if !QUESTIONS.contains(&method) {
             bail!("{method} is not a question for a language server");
         }
-        let server = self.server_for(folder, file)?;
+        let server = self.server_for(folder, file, None)?;
         if method.starts_with("textDocument/") {
             params["textDocument"] = id(file);
         }
@@ -377,7 +386,12 @@ impl Languages {
     }
 
     /// The one that has the file open, or else could open it.
-    fn server_for(&self, folder: &Path, file: &Path) -> Result<Arc<Server>> {
+    fn server_for(
+        &self,
+        folder: &Path,
+        file: &Path,
+        chosen: Option<&[String]>,
+    ) -> Result<Arc<Server>> {
         let servers = lock(&self.servers);
         let mut there: Vec<_> = servers.iter().filter(|(key, _)| key.0 == folder).collect();
         let has = |server: &Server| lock(&server.inner).documents.contains_key(file);
@@ -385,8 +399,10 @@ impl Languages {
             return Ok((*server).clone());
         }
         let programs = known(file).map_or(&[][..], |known| known.2);
-        let fits = |key: &Key| programs.iter().any(|words| words[0] == key.1[0]);
-        // One that the user chose is not in our list.
+        let fits = |key: &Key| match chosen {
+            Some(chosen) => key.1 == chosen,
+            None => programs.iter().any(|words| words[0] == key.1[0]),
+        };
         there.sort_by_key(|(key, _)| !fits(key));
         let (_, server) = there.first().context("no language server runs for this file")?;
         Ok((*server).clone())
@@ -738,7 +754,7 @@ mod tests {
         assert!(matches!(help, Help::Ready { .. }), "{help:?}");
         let (sender, told) = mpsc::channel();
         let tell: Tell = Arc::new(move |list| drop(sender.send(list)));
-        languages.open(&folder, &file, 1, text, tell).unwrap();
+        languages.open(&folder, &file, Of::default(), 1, text, tell).unwrap();
         let first = told.recv_timeout(Duration::from_secs(30)).unwrap();
         println!("problems after {:?}: {first}", started.elapsed());
         assert!(first.to_string().contains("declared and not used"));

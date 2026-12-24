@@ -72,6 +72,8 @@ Low memory use and speed guide every decision. This is why we use Rust.
 - Only the daemon runs debuggers, in `crates/daemon/src/debug.rs`, and only when
   the user starts one. Whoever reaches a debugger can run anything as the user,
   so none may listen where others can connect.
+- Extensions hold no code. Add one only after the user has seen every command that
+  it names, and copy only the files that we use.
 - After a restart, run again only shells and known agents, never other commands.
 - Do not use a terminal or agent while holding the session lock. See the note at
   the top of `crates/daemon/src/core.rs`.
