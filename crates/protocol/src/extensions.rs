@@ -14,7 +14,11 @@ use crate::Paths;
 const MANIFEST: &str = "extension.toml";
 const LICENCES: &[&str] = &["LICENSE", "LICENSE.md", "LICENSE.txt"];
 const MAX_FILE: u64 = 64 * 1024;
-const MAX_THEMES: usize = 50;
+const MAX_THEMES: usize = 20;
+/// The user has to be able to read all of it before agreeing.
+const MAX_LANGUAGES: usize = 10;
+const MAX_ENDINGS: usize = 10;
+const MAX_COMMAND: usize = 200;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,8 +88,19 @@ impl Extension {
         if !is_name(&found.name) {
             bail!("an extension's name has only small letters, digits and \"-\"");
         }
+        if found.languages.len() > MAX_LANGUAGES {
+            bail!("an extension has at most {MAX_LANGUAGES} languages");
+        }
         for language in &found.languages {
-            if language.endings.is_empty() || !language.endings.iter().all(|end| is_name(end)) {
+            let command = language.server.join(" ");
+            let plain = command.chars().all(|c| c.is_ascii_graphic() || c == ' ');
+            if command.len() > MAX_COMMAND || !plain || command.contains("  ") {
+                bail!("a language server's command has to be short and plain");
+            }
+            if language.endings.len() > MAX_ENDINGS
+                || language.endings.is_empty()
+                || !language.endings.iter().all(|end| is_name(end))
+            {
                 bail!("a language needs the endings of its files, such as \"dart\"");
             }
             // The user's own program, and not one that somebody brings along.
@@ -238,6 +253,9 @@ mod tests {
             ("['dart', ", "['/tmp/dart', "),
             ("endings = ['dart']", "endings = []"),
             ("like", "unknown"),
+            ("language-server", "a                    b"),
+            ("language-server", "\u{202e}x"),
+            ("language-server", &"x".repeat(MAX_COMMAND)),
         ] {
             assert!(DART.contains(old));
             fs::write(dir.path().join(MANIFEST), DART.replacen(old, new, 1)).unwrap();

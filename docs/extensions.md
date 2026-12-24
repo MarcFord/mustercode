@@ -30,6 +30,9 @@ like = "ts"                            # optional: use the colours of .ts files
 server = ["dart", "language-server"]   # optional: the program and its arguments
 ```
 
+An extension has at most 10 languages with 10 endings each, and 20 themes. A command
+has at most 200 characters, all plain ones.
+
 `like` takes the ending of a language that the editor has colours for: `css`, `go`,
 `html`, `js`, `json`, `md`, `py`, `rs`, `sh`, `sql`, `toml`, `ts`, `tsx`, `yaml`.
 Your own choice under `[languages]` in the settings counts more than an extension's.
