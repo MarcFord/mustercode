@@ -179,10 +179,13 @@ fn claude(arguments: &[String]) {
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
+        // Like the real one, it does not tell its mode when it starts.
+        let mode = (event != "SessionStart")
+            .then(|| after("--permission-mode").unwrap_or_else(|| "default".into()));
         let input = json!({
             "hook_event_name": event,
             "session_id": "conversation-1",
-            "permission_mode": "default",
+            "permission_mode": mode,
             "source": "startup",
             "tool_name": "Bash",
             "tool_input": { "command": "make" },

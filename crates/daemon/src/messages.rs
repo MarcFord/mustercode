@@ -2,7 +2,9 @@
 //!
 //! A message is written down before it is sent, and one that cannot be written
 //! down is not sent. The daemon counts how many agents prompted each other
-//! since the user's last prompt. At the limit, the user decides.
+//! since the user's last prompt. At the limit, the user decides. So it is with
+//! each message to an agent that acts without asking: a more careful one could
+//! have it do what it may not do itself.
 
 use std::{collections::HashSet, path::Path};
 
@@ -65,6 +67,8 @@ impl Daemon {
             bail!("an agent cannot prompt itself");
         }
         let kept = prompts::without_secrets(text.trim(), self.environment());
+        // Before the lock, because this looks at the terminal.
+        let unattended = self.is_unattended(to);
         let (mut message, limit) = {
             let mut sessions = lock(&self.sessions);
             let find = |id| sessions.all.get(&id).with_context(|| format!("no session {id}"));
@@ -79,10 +83,11 @@ impl Daemon {
             if !is_agent(receiver) {
                 bail!("session {to} is not an agent");
             }
+            let unattended = unattended?;
             let known = sessions.projects.iter().find(|project| project.path == own);
             let limit = known.and_then(|project| project.chain_limit).unwrap_or(CHAIN_LIMIT);
             let depth = sender.depth + 1;
-            let fate = if depth > limit { Fate::Held } else { Fate::Sending };
+            let fate = if depth > limit || unattended { Fate::Held } else { Fate::Sending };
             let waits = |held: &Message| (held.from, held.to) == (from, to);
             if limit > 0 && fate == Fate::Held && sessions.held.iter().any(waits) {
                 bail!("an earlier message to session {to} still waits for the user; stop here");
@@ -96,6 +101,7 @@ impl Daemon {
                 sender: name(from, sender),
                 receiver: name(to, receiver),
                 depth,
+                unattended,
                 text: kept,
                 fate,
             };
@@ -109,7 +115,14 @@ impl Daemon {
         }
         self.note(&message)?;
         if message.fate == Fate::Held {
+            let unattended = message.unattended;
             self.hold(message);
+            if unattended {
+                bail!(
+                    "session {to} acts without asking, so the user decides about each message to \
+                     it; the user was asked whether to send this, so stop here"
+                );
+            }
             bail!(
                 "agents reached the limit of prompts to each other after one of the user, here \
                  {limit}; the user was asked whether to send this, so stop here"
@@ -149,8 +162,12 @@ impl Daemon {
     }
 
     fn hold(&self, message: Message) {
+        let title = match message.unattended {
+            true => "A message waits for you",
+            false => "Agents reached their limit",
+        };
         let notification = Notification {
-            title: "Agents reached their limit".into(),
+            title: title.into(),
             text: format!("{} wants to prompt {}", message.sender, message.receiver),
         };
         lock(&self.sessions).held.push(message);
@@ -236,6 +253,7 @@ mod tests {
             sender: "a".into(),
             receiver: "b".into(),
             depth: 1,
+            unattended: false,
             text: "hi".into(),
             fate,
         };

@@ -307,8 +307,12 @@ logged and visible, and chain length is limited.
   the receiver's state, when that waits for an answer, and when the user has
   typed something there and not sent it.
 - A message says that it is from an agent and not from the user.
-- Not solved: an agent that acts without asking does what a more careful one
-  tells it. The daemon also knows the sender only by `MUSTERCODE_SESSION`, so a
+- Decided: a message to an agent that acts without asking always waits in the
+  inbox. Otherwise a careful agent could have it do what it may not do itself.
+  The agent's last report counts, else its arguments. Claude Code's screen can
+  add to that, because its hooks say nothing at the start or when the mode changes.
+- Not solved: when only the settings of Codex or Grok turn the questions off, we
+  do not know it, and messages go through. The daemon also knows the sender only by `MUSTERCODE_SESSION`, so a
   program that removes this is taken for the user, as any program of the user is.
 
 ## Language servers

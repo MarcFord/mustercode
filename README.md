@@ -82,8 +82,14 @@ Every message is written down: **Show what the agents told each other** in the
 commands, or `mustercode messages`. After one prompt of yours, agents can prompt
 each other 5 times. Then the next message waits in the inbox, where you send or
 discard it. **Choose how often agents may prompt each other** changes this for a
-project, and "Never" turns it off. An agent that acts without asking also does
-what other agents tell it.
+project, and "Never" turns it off.
+
+A message to an agent that acts without asking always waits in the inbox, so
+that a careful agent cannot have it do what it may not do itself. Mustercode
+knows this from what the agent reports, from how it was started, and from Claude
+Code's screen. OpenCode always counts, because it asks for nearly nothing unless
+you set it up to. For Codex and Grok only the arguments count: when their own
+settings turn the questions off, Mustercode does not know.
 
 ## Code
 

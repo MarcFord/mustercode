@@ -857,6 +857,7 @@ fn the_user_decides_about_a_long_chain_of_agents(cx: &mut TestAppContext) {
         sender: "claude 1".into(),
         receiver: "claude 2".into(),
         depth: 6,
+        unattended: id == 8,
         text: "go on".into(),
         fate: Fate::Held,
     };

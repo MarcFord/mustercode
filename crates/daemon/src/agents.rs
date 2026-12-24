@@ -150,10 +150,53 @@ pub fn report_from_hook(input: &Value) -> Report {
 /// Whether an agent in this permission mode acts without asking.
 pub fn is_unattended(mode: &str) -> Option<bool> {
     match mode {
-        "default" | "plan" | "acceptEdits" | "read-only" => Some(false),
-        "bypassPermissions" | "dontAsk" | "full-access" => Some(true),
+        "default" | "manual" | "plan" | "acceptEdits" | "read-only" => Some(false),
+        "auto" | "bypassPermissions" | "dontAsk" | "full-access" => Some(true),
         _ => None,
     }
+}
+
+/// Whether an agent started like this acts without asking, as far as its
+/// arguments say. Its own settings can say so too, and we do not read those.
+pub fn starts_unattended(command: &[String]) -> bool {
+    // It allows everything unless the user's settings say otherwise.
+    if identify(command) == Some("opencode") {
+        return true;
+    }
+    command.iter().enumerate().any(|(at, word)| {
+        let (name, value) = match word.split_once('=') {
+            Some((name, value)) => (name, value),
+            None => (word.as_str(), command.get(at + 1).map_or("", String::as_str)),
+        };
+        match name {
+            "--dangerously-skip-permissions"
+            | "--dangerously-bypass-approvals-and-sandbox"
+            | "--yolo"
+            | "--full-auto"
+            | "--approve-for-me"
+            | "--always-approve" => true,
+            "--permission-mode" => is_unattended(value).unwrap_or(true),
+            "-a" | "--ask-for-approval" => value == "never",
+            "-s" | "--sandbox" => value == "danger-full-access",
+            "-c" | "--config" => value.split_once('=').is_some_and(|(key, value)| {
+                let value = value.trim().trim_matches(['"', '\'']);
+                matches!(
+                    (key.trim(), value),
+                    ("approval_policy", "never") | ("sandbox_mode", "danger-full-access")
+                )
+            }),
+            _ => false,
+        }
+    })
+}
+
+/// Whether the last lines of Claude Code's screen say that it acts without
+/// asking. Its hooks do not tell before the first prompt, nor when the user
+/// changes the mode.
+pub fn shows_unattended(screen: &str) -> bool {
+    let last = screen.lines().rev().filter(|line| !line.trim().is_empty()).take(6);
+    let modes = ["bypass permissions on", "auto mode on", "don't ask on"];
+    last.into_iter().any(|line| modes.iter().any(|mode| line.contains(mode)))
 }
 
 #[cfg(test)]
@@ -210,6 +253,35 @@ mod tests {
         assert_eq!(command, r"'/a b/it'\''s' hook");
         for line in ["claude --settings x", "claude mcp list", "codex", "zsh"] {
             assert!(reporting_arguments(&words(line), "x").is_empty(), "{line}");
+        }
+    }
+
+    #[test]
+    fn knows_who_acts_without_asking() {
+        for (line, unattended) in [
+            ("claude", false),
+            ("claude --permission-mode plan", false),
+            ("claude --permission-mode manual", false),
+            ("claude --permission-mode=auto", true),
+            ("claude --permission-mode something-new", true),
+            ("claude --dangerously-skip-permissions", true),
+            ("claude --allow-dangerously-skip-permissions", false),
+            ("codex -a on-request -s workspace-write", false),
+            ("codex -a never", true),
+            ("codex -c approval_policy=\"never\"", true),
+            ("codex --sandbox danger-full-access", true),
+            ("node /lib/codex.js --yolo", true),
+            ("grok --always-approve", true),
+            ("opencode acp", true),
+        ] {
+            assert_eq!(starts_unattended(&words(line)), unattended, "{line}");
+        }
+        let screen = |mode: &str| format!("auto mode on\n1\n2\n3\n4\n5\n> \n  {mode}\n\n");
+        for mode in ["bypass permissions on (shift+tab)", "auto mode on", "don't ask on"] {
+            assert!(shows_unattended(&screen(mode)), "{mode}");
+        }
+        for mode in ["manual mode on", "accept edits on", "plan mode on"] {
+            assert!(!shows_unattended(&screen(mode)), "{mode}");
         }
     }
 

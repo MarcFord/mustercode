@@ -85,7 +85,10 @@ impl Workspace {
         let who = format!("{} wants to prompt {}", message.sender, message.receiver);
         let steps = message.depth.saturating_sub(1);
         let times = if steps == 1 { "once".to_owned() } else { format!("{steps} times") };
-        let why = format!("{project} · agents prompted each other {times} since your prompt");
+        let why = match message.unattended {
+            true => format!("{project} · {} acts without asking", message.receiver),
+            false => format!("{project} · agents prompted each other {times} since your prompt"),
+        };
         let button = |number, label: &'static str, send| {
             Button::new((label, id as usize))
                 .label(format!("{number}  {label}"))

@@ -131,6 +131,8 @@ struct Foreground {
     pid: u32,
     since: Instant,
     agent: Option<&'static str>,
+    /// It was started so that it acts without asking.
+    unattended: bool,
 }
 
 /// How much of a session's content a client has.
@@ -169,6 +171,15 @@ impl Signal {
 }
 
 impl Session {
+    /// What the agent said last counts more than how it was started.
+    fn unattended(&self) -> Option<bool> {
+        self.unattended.or_else(|| {
+            let started = agents::starts_unattended(&self.spec.command)
+                || self.foreground.is_some_and(|foreground| foreground.unattended);
+            started.then_some(true)
+        })
+    }
+
     fn new(spec: SessionSpec, task: TaskId, size: TerminalSize) -> Self {
         Self {
             agent: agents::identify(&spec.command),
@@ -241,7 +252,7 @@ impl Session {
             since: self.since,
             asks: self.asks.clone(),
             turns: self.tracker.turns,
-            unattended: self.unattended.filter(|_| ended.is_none()),
+            unattended: self.unattended().filter(|_| ended.is_none()),
             pid: pid.filter(|_| ended.is_none()),
             exit_code: ended.and_then(|ended| ended.code),
             note: self.note.clone(),
@@ -927,6 +938,26 @@ impl Daemon {
         terminal.write("\r")
     }
 
+    /// Whether that agent acts without asking, as far as anything says so.
+    pub fn is_unattended(&self, id: SessionId) -> Result<bool> {
+        let program = self.running(id)?;
+        let (known, agent, state) =
+            self.with(id, |session| (session.unattended(), session.agent, session.tracker.state))?;
+        Ok(match program {
+            Program::Acp(_) if state == State::Unknown => {
+                bail!("that agent is still starting; try again later")
+            }
+            _ if known == Some(true) => true,
+            Program::Acp(_) => false,
+            // The user can have changed it since the agent last told us.
+            Program::Terminal(terminal) => {
+                agent == Some("claude") && agents::shows_unattended(&terminal.screen())
+                    || known.is_none()
+                        && look_up(&terminal, None).is_some_and(|found| found.unattended)
+            }
+        })
+    }
+
     /// In a shell the text would run as a command, and on a screen that we do
     /// not understand Enter could approve something.
     fn refuse_unless_ready(&self, id: SessionId, terminal: &Terminal) -> Result<()> {
@@ -1469,8 +1500,10 @@ fn look_up(terminal: &Terminal, known: Option<Foreground>) -> Option<Foreground>
         return Some(known);
     }
     let since = known.map_or_else(Instant::now, |known| known.since);
-    let agent = platform::command_line(pid).and_then(|command| agents::identify(&command));
-    Some(Foreground { pid, since, agent })
+    let command = platform::command_line(pid).unwrap_or_default();
+    let agent = agents::identify(&command);
+    let unattended = agent.is_some() && agents::starts_unattended(&command);
+    Some(Foreground { pid, since, agent, unattended })
 }
 
 pub fn find_program(name: &str, environment: &Environment, cwd: &Path) -> Result<String> {

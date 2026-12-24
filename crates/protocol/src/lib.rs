@@ -30,7 +30,7 @@ pub use system::*;
 pub use transport::*;
 
 /// Raised whenever a message changes in a way older peers cannot read.
-pub const PROTOCOL: u32 = 7;
+pub const PROTOCOL: u32 = 8;
 
 /// Set in the environment of every program the daemon starts.
 pub const SESSION_VARIABLE: &str = "MUSTERCODE_SESSION";
@@ -634,6 +634,9 @@ pub struct Message {
     pub receiver: String,
     /// The user's prompt was 0, and each message after it adds one.
     pub depth: u32,
+    /// The receiver acts without asking, so the user decides about the message.
+    #[serde(default)]
+    pub unattended: bool,
     /// Without what looks like a secret.
     pub text: String,
     pub fate: Fate,
@@ -647,7 +650,8 @@ pub enum Fate {
     Sent,
     /// The receiver could not take it.
     Refused,
-    /// The chain was too long, so the user decides.
+    /// The user decides, because the chain was too long or the receiver acts
+    /// without asking.
     Held,
     Dropped,
 }

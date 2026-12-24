@@ -494,6 +494,35 @@ fn agents_prompt_each_other_until_the_limit() {
 }
 
 #[test]
+fn the_user_decides_about_messages_to_an_agent_that_acts_without_asking() {
+    let daemon = Daemon::new().quiet();
+    let project = daemon.repository();
+    let claude = daemon.fake("claude");
+    let cwd = project.to_str().unwrap();
+    daemon.run(&["new", "--here", "--cwd", cwd, "--", &claude]);
+    let free = ["--permission-mode", "bypassPermissions"];
+    daemon.run(&["new", "--here", "--cwd", cwd, "--", &claude, free[0], free[1]]);
+    daemon.until_state("1", State::Idle);
+    // It has not told its mode yet, but it was started like that.
+    assert_eq!(daemon.until_state("2", State::Idle).unattended, Some(true));
+    let tell =
+        |from: &str, to: &str, text: &str| from_session(&daemon, from, &["prompt", to, text]);
+    assert!(tell("1", "2", "one").unwrap_err().contains("acts without asking"));
+    assert!(tell("1", "2", "two").unwrap_err().contains("still waits"));
+    let held = daemon.overview().held;
+    assert_eq!((held.len(), held[0].unattended, held[0].depth), (1, true, 1));
+    assert!(!daemon.run(&["read", "2"]).contains("one"));
+
+    daemon.run(&["release", &held[0].id.to_string()]);
+    daemon.until_shows("2", "finished");
+    assert!(daemon.run(&["read", "2"]).contains("one"));
+    daemon.until_state("2", State::Done);
+    // One yes is for one message, and the other direction stays free.
+    assert!(tell("1", "2", "three").unwrap_err().contains("acts without asking"));
+    tell("2", "1", "four").unwrap();
+}
+
+#[test]
 fn messages_reach_only_agents_that_can_take_them() {
     let daemon = Daemon::new().quiet();
     let project = daemon.repository();
